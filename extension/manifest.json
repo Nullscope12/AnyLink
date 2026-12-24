@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "AnyLink — Universal Downloader",
+  "version": "1.0.0",
+  "description": "Send any video, audio, or file link directly to your local AnyLink downloader.",
+  "permissions": ["contextMenus", "activeTab"],
+  "host_permissions": ["http://127.0.0.1:8765/*", "http://localhost:8765/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send to AnyLink"
+  }
+}

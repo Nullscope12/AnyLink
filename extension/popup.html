@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 310px;
+        padding: 14px;
+        font-family: Inter, system-ui, sans-serif;
+        background: #07080f;
+        color: #f8fafc;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .brand {
+        font-weight: 700;
+        font-size: 16px;
+        background: linear-gradient(110deg, #8b5cf6, #06b6d4, #ec4899);
+        -webkit-background-clip: text;
+        color: transparent;
+      }
+      .status {
+        font-size: 11px;
+        color: #94a3b8;
+      }
+      .url-box {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.05);
+        color: #e2e8f0;
+        font-size: 12px;
+        margin-bottom: 10px;
+        outline: none;
+      }
+      .btn {
+        width: 100%;
+        border: none;
+        border-radius: 10px;
+        padding: 9px 12px;
+        font-weight: 600;
+        font-size: 13px;
+        cursor: pointer;
+        margin-bottom: 8px;
+        color: #fff;
+      }
+      .btn-primary {
+        background: linear-gradient(110deg, #8b5cf6, #06b6d4, #ec4899);
+      }
+      .btn-secondary {
+        background: rgba(255, 255, 255, 0.09);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      .msg {
+        font-size: 12px;
+        min-height: 18px;
+        color: #2dd4bf;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">AnyLink</div>
+      <div id="status" class="status">Checking...</div>
+    </div>
+    <input id="urlInput" class="url-box" type="text" placeholder="Tab URL..." />
+    <button id="btnVideo" class="btn btn-primary">Download Video / File</button>
+    <button id="btnMp3" class="btn btn-secondary">Extract MP3 (320 kbps)</button>
+    <button id="btnOpen" class="btn btn-secondary">Open AnyLink Dashboard</button>
+    <div id="msg" class="msg"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

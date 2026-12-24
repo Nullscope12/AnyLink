@@ -1,0 +1,11 @@
+{
+  "save_dir": "c:\\Users\\grand\\OneDrive\\Desktop\\AnyLink\\downloads",
+  "theme": "obsidian-prism",
+  "default_mp3_bitrate": "320",
+  "max_concurrent": 5,
+  "speed_limit_kbps": 0,
+  "turbo_threads": 16,
+  "auto_sort_folders": true,
+  "site_scanner_enabled": true,
+  "custom_theme": null
+}

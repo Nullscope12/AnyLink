@@ -1186,14 +1186,20 @@ private fun ProbeOptionsCard(
                 val hasFolders = remember(probe.playlistEntries) {
                     probe.playlistEntries.any { it.folderPath.isNotBlank() }
                 }
-                val isFileCollection = remember(probe.extractor, probe.kind, hasFolders) {
-                    hasFolders ||
-                        probe.kind == "direct" ||
-                        probe.extractor.lowercase() in setOf(
-                            "mega", "mediafire", "gofile", "pixeldrain", "filebin",
-                            "bunkr", "cyberdrop", "terabox", "yandex", "wetransfer",
-                            "swisstransfer", "upload.ee", "fileditch", "vikingfile",
-                            "akirabox", "mixdrop", "voe",
+                val isStreamServerList = remember(probe.extractor) {
+                    probe.extractor.lowercase() == "vidbox"
+                }
+                val isFileCollection = remember(probe.extractor, probe.kind, hasFolders, isStreamServerList) {
+                    !isStreamServerList && (
+                        hasFolders ||
+                            probe.kind == "direct" ||
+                            probe.extractor.lowercase() in setOf(
+                                "mega", "mediafire", "gofile", "pixeldrain", "hubcloud", "hubdrive", "4khdhub",
+                                "gdflix", "filepress", "vcloud", "fastdl", "filebin",
+                                "bunkr", "cyberdrop", "terabox", "yandex", "wetransfer",
+                                "swisstransfer", "upload.ee", "fileditch", "vikingfile",
+                                "akirabox", "mixdrop", "voe",
+                            )
                         )
                 }
                 val videoOnlyEntries = remember(probe.playlistEntries) {
@@ -1214,7 +1220,11 @@ private fun ProbeOptionsCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "${if (isFileCollection) "Files & Folders" else "Episodes"} (${selectedPlaylist.size}/${probe.playlistEntries.size})",
+                        "${when {
+                            isStreamServerList -> "Streaming Servers"
+                            isFileCollection -> "Files & Folders"
+                            else -> "Episodes"
+                        }} (${selectedPlaylist.size}/${probe.playlistEntries.size})",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = PrismCyan,
@@ -1319,7 +1329,8 @@ private fun ProbeOptionsCard(
                                 runningIdx++
                                 val checked = entry.url in selectedPlaylist
                                 val ext = entry.title.substringAfterLast('.', "").lowercase()
-                                val canWatch = ext in playableExts ||
+                                val canWatch = isStreamServerList ||
+                                    ext in playableExts ||
                                     '.' !in entry.title ||
                                     !entry.alternateStreamUrl.isNullOrBlank() ||
                                     (!entry.isDirect && !isFileCollection)

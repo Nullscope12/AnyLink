@@ -46,7 +46,7 @@ def _load_release_env() -> dict[str, str]:
                 line.startswith(("ghp_", "github_pat_", "gho_")) or len(line) >= 20
             ):
                 values["GITHUB_TOKEN"] = line
-    for k in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REPO"):
+    for k in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REPO", "CDN_MIRROR_BASE"):
         if os.environ.get(k):
             values[k] = os.environ[k].strip()
     return values
@@ -197,6 +197,7 @@ def main() -> int:
     parser.add_argument("--notes", type=str, default="Bug fixes, streaming improvements, and extractor updates.", help="Release notes shown to users")
     parser.add_argument("--skip-build", action="store_true", help="Use existing dist/AnyLink-Android.apk without rebuilding")
     parser.add_argument("--extra-asset", action="append", default=[], help="Additional release asset file path to upload (e.g., Windows installer .exe)")
+    parser.add_argument("--mirror-base", type=str, default="", help="Optional fast CDN base URL hosting release copies (e.g., Cloudflare R2 public URL)")
     parser.add_argument("--dry-run", action="store_true", help="Build and generate update.json without uploading")
     args = parser.parse_args()
 
@@ -249,14 +250,17 @@ def main() -> int:
     primary_abi, primary_path, primary_sha = upload_apks[0]
     apk_url = f"https://github.com/{repo}/releases/download/{tag}/{primary_path.name}"
 
-    apks_map = {
-        abi: {
+    mirror_base = (args.mirror_base or env_vals.get("CDN_MIRROR_BASE") or "").strip().rstrip("/")
+    apks_map = {}
+    for abi, path, sha in upload_apks:
+        entry: dict[str, Any] = {
             "url": f"https://github.com/{repo}/releases/download/{tag}/{path.name}",
             "sha256": sha,
             "size": path.stat().st_size,
         }
-        for abi, path, sha in upload_apks
-    }
+        if mirror_base:
+            entry["mirrors"] = [f"{mirror_base}/{tag}/{path.name}"]
+        apks_map[abi] = entry
 
     manifest = {
         "versionCode": vcode,

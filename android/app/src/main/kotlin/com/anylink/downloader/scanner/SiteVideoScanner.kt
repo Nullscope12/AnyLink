@@ -41,8 +41,12 @@ object SiteVideoScanner {
     )
 
     private val streamExts = listOf(".m3u8", ".mpd")
-    private val videoExts = listOf(".mp4", ".mkv", ".webm", ".mov", ".m4v")
-    private val downloadExts = listOf(".zip", ".rar", ".7z", ".apk", ".pdf", ".iso", ".exe", ".mp3", ".m4a")
+    private val videoExts = listOf(".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv")
+    private val downloadExts = listOf(
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+        ".apk", ".pdf", ".iso", ".exe", ".dmg", ".epub",
+        ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav",
+    )
 
     private fun isAdUrl(lowerUrl: String): Boolean = adSkipPatterns.any { it in lowerUrl }
 
@@ -337,10 +341,18 @@ object SiteVideoScanner {
                                 view.evaluateJavascript(
                                     """
                                     (function(){
-                                        var v = document.querySelector('video');
-                                        if (v && v.play) { try { v.muted = true; v.play(); } catch(e){} }
-                                        var btn = document.querySelector('#bigPlay, [class*="play"], [id*="play"], a[href*="/download"], button[id*="download"]');
-                                        if (btn && btn.click) { try { btn.click(); } catch(e){} }
+                                        function poke(doc){
+                                            if (!doc) return;
+                                            var v = doc.querySelector('video');
+                                            if (v && v.play) { try { v.muted = true; v.play(); } catch(e){} }
+                                            var btn = doc.querySelector('#bigPlay, .vjs-big-play-button, .jw-icon-playback, .plyr__control--overlaid, button[aria-label*="play" i], [class*="play-btn"], [class*="playBtn"], [class*="play-button"], a[href*="/download"], button[id*="download"]');
+                                            if (btn && btn.click) { try { btn.click(); } catch(e){} }
+                                        }
+                                        poke(document);
+                                        var frames = document.querySelectorAll('iframe');
+                                        for (var i = 0; i < frames.length; i++) {
+                                            try { poke(frames[i].contentDocument); } catch(e){}
+                                        }
                                     })();
                                     """.trimIndent(),
                                     null,

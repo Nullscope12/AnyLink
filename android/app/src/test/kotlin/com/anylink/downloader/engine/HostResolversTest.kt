@@ -138,7 +138,8 @@ class HostResolversTest {
                 },
                 "armeabi-v7a": {
                   "url": "https://github.com/Nullscope12/AnyLink/releases/latest/download/AnyLink-Android-armv7.apk",
-                  "sha256": "sha_armv7"
+                  "sha256": "sha_armv7",
+                  "mirrors": ["https://cdn.example.com/v1.0.1/AnyLink-Android-armv7.apk"]
                 }
               },
               "notes": "Smaller split APKs and TeraBox VOD streaming fix"
@@ -150,6 +151,7 @@ class HostResolversTest {
         assertEquals("1.0.1", parsed?.versionName)
         assertEquals("https://github.com/Nullscope12/AnyLink/releases/latest/download/AnyLink-Android-armv7.apk", parsed?.apkUrl)
         assertEquals("sha_armv7", parsed?.sha256)
+        assertEquals(listOf("https://cdn.example.com/v1.0.1/AnyLink-Android-armv7.apk"), parsed?.mirrorUrls)
     }
 
     @Test
@@ -734,5 +736,200 @@ class HostResolversTest {
         assertEquals(2, parsedCar.playlistEntries.size)
         assertEquals("https://cdn.example.com/1.mp4", parsedCar.playlistEntries[0].url)
         assertEquals("https://cdn.example.com/2.jpg", parsedCar.playlistEntries[1].url)
+    }
+
+    @Test
+    fun cloudHostResolver_decodeGreenMotorsUrl_unwrapsDoubleB64Rot13Json() {
+        val target = "https://hubcloud.mov/drive/lqullftrgurg5uz"
+        val b64Url = java.util.Base64.getEncoder().encodeToString(target.toByteArray(Charsets.UTF_8))
+        val jsonPayload = """{"o":"$b64Url"}"""
+        val s4 = java.util.Base64.getEncoder().encodeToString(jsonPayload.toByteArray(Charsets.UTF_8))
+        val rot = buildString {
+            for (ch in s4) {
+                append(
+                    when (ch) {
+                        in 'a'..'m', in 'A'..'M' -> ch + 13
+                        in 'n'..'z', in 'N'..'Z' -> ch - 13
+                        else -> ch
+                    }
+                )
+            }
+        }
+        val s2 = java.util.Base64.getEncoder().encodeToString(rot.toByteArray(Charsets.UTF_8))
+        val s1 = java.util.Base64.getEncoder().encodeToString(s2.toByteArray(Charsets.UTF_8))
+        val html = """<script>s('o','$s1',180*1000);</script>"""
+        assertEquals(target, CloudHostResolver.decodeGreenMotorsUrl(html))
+    }
+
+    @Test
+    fun cloudHostResolver_parseHubCloudServerLinks_filtersAdsAndPrioritizesFsl() {
+        val html = """
+            <html><body>
+              <a href="https://t.me/fakechannel">Download Telegram</a>
+              <a href="https://winexch.com/promo">Download Fast Server</a>
+              <a href="https://hubcloud.mov/drive/zd/abc">Download [TBOX Server]</a>
+              <a href="https://8f420fed.r2.cloudflarestorage.com/hub/movie.mkv">Download [FSL Server]</a>
+              <a href="https://pixeldrain.dev/u/xyz999">Download [PixelServer]</a>
+            </body></html>
+        """.trimIndent()
+        val parsed = CloudHostResolver.parseHubCloudServerLinks(html, "https://gamerxyt.com/hubcloud.php?id=1")
+        assertEquals(3, parsed.size)
+        assertEquals("FSL Server", parsed[0].label)
+        assertTrue(parsed[0].isDirect)
+        assertEquals("PixelServer", parsed[1].label)
+        assertFalse(parsed[1].isDirect)
+        assertEquals("TBOX Server", parsed[2].label)
+        assertFalse(parsed[2].isDirect)
+    }
+
+    @Test
+    fun cloudHostResolver_parseFourKHdHubCards_groupsQualitiesAndLinks() {
+        val html = """
+            <div class="file-title">Revenge.2017.2160p.WEB-DL.DV.HDR.HEVC.mkv</div>
+            <div class="links">
+              <a href="https://greenmotors.club/?id=aaa">Download HubCloud</a>
+              <a href="https://greenmotors.club/?id=bbb">Download HubDrive</a>
+            </div>
+            <div class="file-title">Revenge.2017.1080p.BluRay.H.264.mkv</div>
+            <div class="links">
+              <a href="https://hubcloud.mov/drive/xyz123">Download HubCloud</a>
+              <a href="https://t.me/noise">Join Telegram</a>
+            </div>
+        """.trimIndent()
+        val cards = CloudHostResolver.parseFourKHdHubCards(html, "https://4khdhub.lol/revenge-movie-8866/")
+        assertEquals(2, cards.size)
+        assertTrue(cards[0].qualityFolder.startsWith("2160P DV HDR"))
+        assertEquals(2, cards[0].links.size)
+        assertTrue(cards[1].qualityFolder.startsWith("1080P H.264"))
+        assertEquals(1, cards[1].links.size)
+    }
+
+    @Test
+    fun cloudHostResolver_extractVidBoxSourcesAndInnerServers_parsesFluxAndCrate() {
+        val pageHtml = """<div data-sources='[{"name":"Flux","url":"/boxed/wzr9x/1"},{"name":"Crate","url":"/boxed/vb/1"}]'></div>"""
+        val sources = CloudHostResolver.extractVidBoxSources(pageHtml, "https://vidbox.cx/film/ymtgn3-the-nun-2018")
+        assertEquals(2, sources.size)
+        assertEquals("https://vidbox.cx/boxed/wzr9x/1", sources[0].url)
+        assertEquals("https://vidbox.cx/boxed/vb/1", sources[1].url)
+
+        val fluxHtml = """<script>var C={"u":"https:\/\/embedo.cc\/movie\/123"};</script>"""
+        val fluxServers = CloudHostResolver.extractVidBoxInnerServers(fluxHtml, "Flux")
+        assertEquals(1, fluxServers.size)
+        assertEquals("https://embedo.cc/movie/123", fluxServers[0].url)
+
+        val crateHtml = """
+            <b>Alpha</b><b>Beta</b>
+            <script>var C={"u":["https:\/\/vidcore.io\/e\/1","https:\/\/www.vidup.to\/e\/2"]};</script>
+        """.trimIndent()
+        val crateServers = CloudHostResolver.extractVidBoxInnerServers(crateHtml, "Crate")
+        assertEquals(2, crateServers.size)
+        assertEquals("https://vidcore.io/e/1", crateServers[0].url)
+        assertEquals("https://www.vidup.to/e/2", crateServers[1].url)
+    }
+
+    @Test
+    fun cloudHostResolver_canHandleAndIsEmbedPlayerHost() {
+        assertTrue(CloudHostResolver.canHandle("https://hubcloud.mov/drive/sswz1cyxlvd1dwa"))
+        assertTrue(CloudHostResolver.canHandle("https://pixeldrain.dev/u/s2yKTpXS"))
+        assertTrue(CloudHostResolver.canHandle("https://4khdhub.lol/revenge-movie-8866/"))
+        assertTrue(CloudHostResolver.canHandle("https://vidbox.cx/film/ymtgn3-the-nun-2018"))
+        assertTrue(CloudHostResolver.canHandle("https://greenmotors.club/?id=abc"))
+        assertTrue(CloudHostResolver.canHandle("https://hubdrive.blog/file/123"))
+        assertFalse(CloudHostResolver.canHandle("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        assertTrue(CloudHostResolver.isEmbedPlayerHost("https://embedo.cc/movie/439079"))
+        assertTrue(CloudHostResolver.isEmbedPlayerHost("https://vidcore.io/e/439079"))
+        assertTrue(CloudHostResolver.isEmbedPlayerHost("https://www.vidy.st/movie/439079"))
+        assertFalse(CloudHostResolver.isEmbedPlayerHost("https://vidbox.cx/film/ymtgn3-the-nun-2018"))
+    }
+
+    @Test
+    fun cloudHostResolver_extractVidBoxSources_handlesDoubleQuotedEntities() {
+        val html = """<div data-sources="[{&quot;name&quot;:&quot;Flux&quot;,&quot;url&quot;:&quot;/boxed/abc/1&quot;}]"></div>"""
+        val sources = CloudHostResolver.extractVidBoxSources(html, "https://vidbox.cx/film/test")
+        assertEquals(1, sources.size)
+        assertEquals("https://vidbox.cx/boxed/abc/1", sources[0].url)
+    }
+
+    @Test
+    fun cloudHostResolver_parseHubCloudServerLinks_prioritizesR2DevAndFsl() {
+        val html = """
+            <a href="https://pub-12345.r2.dev/movies/sample.mkv">Download [FSLv2]</a>
+            <a href="https://hubcloud.mov/drive/zd/99">Download [TBOX Server]</a>
+        """.trimIndent()
+        val parsed = CloudHostResolver.parseHubCloudServerLinks(html, "https://gamerxyt.com/hubcloud.php?id=2")
+        assertEquals(2, parsed.size)
+        assertEquals("FSLv2", parsed[0].label)
+        assertTrue(parsed[0].isDirect)
+        assertFalse(parsed[1].isDirect)
+    }
+
+    @Test
+    fun hostResolvers_extractBuzzheavierCandidates_handlesHtmxWindowOpenAndDlLinks() {
+        val html = """
+            <html><body>
+              <button hx-get="/abc123/download">Download</button>
+              <script>window.open("https://fuckingfast.co/dl/xyz_token_123");</script>
+              <a href="/other/dl/456">Mirror</a>
+              <meta http-equiv="refresh" content="0;url=/meta/dl/789">
+            </body></html>
+        """.trimIndent()
+        val cands = HostResolvers.extractBuzzheavierCandidates(html, "https://fuckingfast.co/abc123#game.part01.rar")
+        assertTrue("https://fuckingfast.co/abc123/download" in cands)
+        assertTrue("https://fuckingfast.co/dl/xyz_token_123" in cands)
+        assertTrue("https://fuckingfast.co/other/dl/456" in cands)
+        assertTrue("https://fuckingfast.co/meta/dl/789" in cands)
+    }
+
+    @Test
+    fun hostResolvers_probeDirectUrlSync_ignoresExtensionlessHlsAndHtmlOverLoopback() {
+        val srv = ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val t = thread {
+            while (!srv.isClosed) {
+                val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                sock.use { s ->
+                    val reader = s.getInputStream().bufferedReader()
+                    val line = reader.readLine().orEmpty()
+                    val isHead = line.startsWith("HEAD ")
+                    while (true) {
+                        val h = reader.readLine()
+                        if (h.isNullOrEmpty()) break
+                    }
+                    val out = s.getOutputStream()
+                    when {
+                        "/hls-octet" in line -> {
+                            val body = "#EXTM3U\n#EXT-X-VERSION:3\nseg0.ts\n".toByteArray()
+                            if (isHead) {
+                                out.write("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            } else {
+                                out.write("HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-${body.size - 1}/${body.size}\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                                out.write(body)
+                            }
+                        }
+                        "/real-mp4" in line -> {
+                            val body = byteArrayOf(0, 0, 0, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+                            if (isHead) {
+                                out.write("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            } else {
+                                out.write("HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-${body.size - 1}/${body.size}\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                                out.write(body)
+                            }
+                        }
+                    }
+                    out.flush()
+                }
+            }
+        }
+        try {
+            val hlsProbe = HostResolvers.probeDirectUrlSync("http://127.0.0.1:${srv.localPort}/hls-octet")
+            assertEquals(null, hlsProbe)
+            val mp4Probe = HostResolvers.probeDirectUrlSync("http://127.0.0.1:${srv.localPort}/real-mp4")
+            assertNotNull(mp4Probe)
+            assertEquals("direct", mp4Probe!!.kind)
+            assertTrue(mp4Probe.supportsResume)
+        } finally {
+            runCatching { srv.close() }
+            t.join(1000)
+        }
     }
 }

@@ -229,6 +229,7 @@ class DownloadManager(private val appContext: Context) {
             "unable to resolve host", "failed to connect", "network is unreachable",
             "unexpected end of stream", "connection abort", "socket", "eof",
             "ssl", "unable to download", "urlopen error", "reset by peer",
+            "http 502", "http 504",
         ).any { it in msg }
     }
 
@@ -541,9 +542,12 @@ class DownloadManager(private val appContext: Context) {
             if (current.status == JobStatus.PAUSED || current.status == JobStatus.CANCELLED) return
 
             try {
-                // Auto-probe if no directUrl / engine resolved yet
+                // Auto-probe if no directUrl / engine resolved yet (or if job points at a multi-server cloud host page)
                 var job = current
-                if (job.directUrl == null && job.megaSpec == null && job.engine == "auto") {
+                val needsCloudReprobe = job.directUrl == null && job.megaSpec == null && job.engine.lowercase() in setOf(
+                    "hubcloud", "hubdrive", "4khdhub", "vidbox", "mediafire", "gdflix", "filepress", "vcloud", "fastdl",
+                )
+                if (job.directUrl == null && job.megaSpec == null && (job.engine == "auto" || needsCloudReprobe)) {
                     updateJob(jobId) { it.copy(status = JobStatus.PROBING, statusDetail = "Resolving media stream...") }
                     val probe = LinkEngine.probeUrl(appContext, job.url, sessionTeraboxNdus)
                     val firstEntry = probe.playlistEntries.firstOrNull()
@@ -576,7 +580,10 @@ class DownloadManager(private val appContext: Context) {
                             saveDir = targetDir.absolutePath,
                         )
                     } ?: return
-                    if (probe.isPlaylist && probe.kind == "direct" && probe.playlistEntries.size > 1) {
+                    val isMirrorPicker = probe.extractor.lowercase() in setOf(
+                        "hubcloud", "hubdrive", "4khdhub", "gdflix", "filepress", "vcloud", "fastdl", "vidbox",
+                    )
+                    if (probe.isPlaylist && probe.kind == "direct" && probe.playlistEntries.size > 1 && !isMirrorPicker) {
                         probe.playlistEntries.drop(1).forEach { entry ->
                             enqueueUrlQuick(
                                 url = entry.url,
@@ -586,7 +593,11 @@ class DownloadManager(private val appContext: Context) {
                                 alternateStreamUrl = entry.alternateStreamUrl,
                                 filesize = entry.filesize,
                                 thumbnail = entry.thumbnail,
-                                engine = if (entry.megaSpec != null) "MEGA" else probe.extractor,
+                                engine = when {
+                                    entry.megaSpec != null -> "MEGA"
+                                    entry.isDirect -> probe.extractor
+                                    else -> "auto"
+                                },
                                 requestHeaders = entry.requestHeaders.ifEmpty { probe.requestHeaders },
                                 megaSpec = entry.megaSpec,
                                 subFolder = entry.folderPath.takeIf { it.isNotBlank() },
@@ -742,8 +753,8 @@ class DownloadManager(private val appContext: Context) {
             var m3u8 = ""
             val tryUrls = if (pollIdx == 0) playlistCandidates else listOf(activePlaylistUrl)
             for (cand in tryUrls) {
-                val reqB = Request.Builder().url(cand).header("User-Agent", HostResolvers.USER_AGENT)
-                job.requestHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqB.header(k, v) }
+                val reqB = Request.Builder().url(cand)
+                HostResolvers.withOriginIfNeeded(job.requestHeaders).forEach { (k, v) -> if (v.isNotBlank()) reqB.header(k, v) }
                 val txt = runCatching {
                     HostResolvers.httpClient.newCall(reqB.build()).execute().use { r ->
                         if (!r.isSuccessful) "" else r.body?.string().orEmpty()
@@ -779,8 +790,8 @@ class DownloadManager(private val appContext: Context) {
                 if (!chosenSub.isNullOrBlank()) {
                     val subAbs = activePlaylistUrl.toHttpUrlOrNull()?.resolve(chosenSub)?.toString() ?: chosenSub
                     activePlaylistUrl = subAbs
-                    val reqSub = Request.Builder().url(subAbs).header("User-Agent", HostResolvers.USER_AGENT)
-                    job.requestHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqSub.header(k, v) }
+                    val reqSub = Request.Builder().url(subAbs)
+                    HostResolvers.withOriginIfNeeded(job.requestHeaders).forEach { (k, v) -> if (v.isNotBlank()) reqSub.header(k, v) }
                     val subTxt = runCatching {
                         HostResolvers.httpClient.newCall(reqSub.build()).execute().use { sr ->
                             if (sr.isSuccessful) sr.body?.string().orEmpty() else ""
@@ -790,7 +801,7 @@ class DownloadManager(private val appContext: Context) {
                 }
             }
 
-            if (("#EXT-X-KEY" in m3u8 && "METHOD=NONE" !in m3u8) || "#EXT-X-MAP" in m3u8) {
+            if (("#EXT-X-KEY" in m3u8 && "METHOD=NONE" !in m3u8) || "#EXT-X-MAP" in m3u8 || "#EXT-X-BYTERANGE" in m3u8) {
                 requiresFallbackEngine = true
                 break
             }
@@ -1265,7 +1276,7 @@ class DownloadManager(private val appContext: Context) {
                     val body = resp.body ?: throw IOException("Empty MEGA response body")
                     val cipher = MegaEngine.createCtrCipher(info.aesKey, info.nonce, startOffset)
                     RandomAccessFile(partFile, "rw").use { raf ->
-                        if (resp.code == 200 && !knownTotal) raf.setLength(0L)
+                        if (resp.code == 200 && chunk.start == 0L) raf.setLength(0L)
                         raf.seek(chunk.current - chunk.start)
                         val readBuf = ByteArray(256 * 1024)
                         val writeBuf = ByteArray(512 * 1024)
@@ -1594,7 +1605,7 @@ class DownloadManager(private val appContext: Context) {
                     }
                     val body = resp.body ?: throw IOException("Empty response body")
                     RandomAccessFile(partFile, "rw").use { raf ->
-                        if (resp.code == 200 && !knownTotal) raf.setLength(0L)
+                        if (resp.code == 200 && chunk.start == 0L) raf.setLength(0L)
                         raf.seek(chunk.current - chunk.start)
                         val readBuf = ByteArray(256 * 1024)
                         val writeBuf = ByteArray(512 * 1024)
@@ -1682,6 +1693,7 @@ class DownloadManager(private val appContext: Context) {
                 addOption("--limit-rate", "${_settings.value.speedLimitKbps}K")
             }
             job.requestHeaders["Referer"]?.let { if (it.isNotBlank()) addOption("--referer", it) }
+            job.requestHeaders["Origin"]?.let { if (it.isNotBlank()) addOption("--add-header", "Origin:$it") }
             job.requestHeaders["User-Agent"]?.let { if (it.isNotBlank()) addOption("--user-agent", it) }
             job.requestHeaders["Cookie"]?.let { if (it.isNotBlank()) addOption("--add-header", "Cookie:$it") }
 

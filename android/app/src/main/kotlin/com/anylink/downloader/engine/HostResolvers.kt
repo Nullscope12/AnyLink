@@ -412,7 +412,17 @@ object HostResolvers {
         if (decodedPath.isNotBlank() && decodedPath.contains('.')) {
             return sanitizeFilename(decodedPath)
         }
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        val ext = runCatching { MimeTypeMap.getSingleton()?.getExtensionFromMimeType(mime) }.getOrNull()
+            ?: when (mime) {
+                "video/mp4" -> "mp4"
+                "video/webm" -> "webm"
+                "video/x-matroska" -> "mkv"
+                "audio/mpeg" -> "mp3"
+                "audio/mp4" -> "m4a"
+                "application/zip" -> "zip"
+                "application/pdf" -> "pdf"
+                else -> null
+            }
         val stem = decodedPath.takeIf { it.isNotBlank() } ?: "download"
         return if (!ext.isNullOrBlank()) sanitizeFilename("$stem.$ext") else sanitizeFilename(stem)
     }
@@ -681,11 +691,20 @@ object HostResolvers {
     }
 
     private fun resolveVimeoFast(url: String): ProbeResult? {
-        val path = url.toHttpUrlOrNull()?.encodedPath ?: return null
-        val vid = Regex("""/(?:video/)?(\d{5,})""").find(path)?.groupValues?.getOrNull(1) ?: return null
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val path = parsed.encodedPath
+        val match = Regex("""/(?:video/)?(\d{5,})(?:/([A-Za-z0-9]{6,}))?""").find(path) ?: return null
+        val vid = match.groupValues[1]
+        val hashParam = match.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }
+            ?: parsed.queryParameter("h")?.takeIf { it.isNotBlank() }
+        val configUrl = if (hashParam != null) {
+            "https://player.vimeo.com/video/$vid/config?h=$hashParam"
+        } else {
+            "https://player.vimeo.com/video/$vid/config"
+        }
         return runCatching {
             val req = Request.Builder()
-                .url("https://player.vimeo.com/video/$vid/config")
+                .url(configUrl)
                 .header("User-Agent", USER_AGENT)
                 .header("Referer", "https://vimeo.com/")
                 .build()
@@ -1336,6 +1355,55 @@ object HostResolvers {
             resolvePinterest(url)?.let { return@withContext it }
         }
 
+        // 4.5. Facebook public Watch / Reel / Video fallback when yt-dlp misses a redirect format
+        if (listOf("facebook.com", "fb.watch", "fb.com", "fb.gg").any { it in host }) {
+            runCatching {
+                httpClient.newCall(
+                    Request.Builder()
+                        .url(url)
+                        .header("User-Agent", USER_AGENT)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .header("Accept-Language", "en-US,en;q=0.9")
+                        .header("Sec-Fetch-Dest", "document")
+                        .header("Sec-Fetch-Mode", "navigate")
+                        .build()
+                ).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val fu = resp.request.url.toString()
+                    val bodyText = resp.body?.string().orEmpty()
+                    val raw = bodyText
+                        .replace("\\/", "/")
+                        .replace("\\u0025", "%")
+                        .replace("\\u0026", "&")
+                        .replace("&amp;", "&")
+                    val title = extractCleanTitle(raw) ?: "facebook_video"
+                    val pats = listOf(
+                        Regex(""""browser_native_hd_url"\s*:\s*"(https?://[^"]+)""""),
+                        Regex(""""playable_url_quality_hd"\s*:\s*"(https?://[^"]+)""""),
+                        Regex(""""browser_native_sd_url"\s*:\s*"(https?://[^"]+)""""),
+                        Regex(""""playable_url"\s*:\s*"(https?://[^"]+)""""),
+                        Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+                    )
+                    for (p in pats) {
+                        val v = p.find(raw)?.groupValues?.getOrNull(1)
+                        if (!v.isNullOrBlank() && ("fbcdn.net" in v.lowercase() || ".mp4" in v.lowercase())) {
+                            return@withContext ProbeResult(
+                                kind = "direct",
+                                url = v,
+                                sourceUrl = url,
+                                title = title,
+                                filename = "$title.mp4",
+                                extractor = "facebook",
+                                supportsResume = true,
+                                directUrl = v,
+                                requestHeaders = mapOf("Referer" to fu, "User-Agent" to USER_AGENT),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. Chinese Media: Bilibili, Douyin, Kuaishou
         if (listOf("douyin.com", "iesdouyin.com", "kuaishou.com", "bilibili.com", "b23.tv").any { it in host }) {
             runCatching {
@@ -1343,9 +1411,12 @@ object HostResolvers {
                 httpClient.newCall(Request.Builder().url(url).header("User-Agent", iphoneUa).build()).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val fu = resp.request.url.toString()
-                        val raw = runCatching { URLDecoder.decode(resp.body?.string().orEmpty(), "UTF-8") }
-                            .getOrDefault(resp.body?.string().orEmpty())
-                            .replace("\\/", "/").replace("\\u0026", "&")
+                        val bodyText = resp.body?.string().orEmpty()
+                        val raw = bodyText
+                            .replace("\\/", "/")
+                            .replace("\\u002F", "/")
+                            .replace("\\u002f", "/")
+                            .replace("\\u0026", "&")
                         val title = extractCleanTitle(raw) ?: "social_video"
                         val v = Regex(""""playAddr"\s*:\s*\[\s*\{\s*"src"\s*:\s*"(https?://[^"]+)"""").find(raw)?.groupValues?.getOrNull(1)
                             ?: Regex(""""videoUrl"\s*:\s*"(https?://[^"]+)"""").find(raw)?.groupValues?.getOrNull(1)
@@ -3648,30 +3719,189 @@ object HostResolvers {
             ?.copy(sourceUrl = url, title = title, extractor = "voe")
     }.getOrNull()
 
-    private fun resolveBuzzheavier(url: String): ProbeResult? {
-        return runCatching {
-            val base = url.trimEnd('/')
-            val noRedirectClient = httpClient.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
-            val req = Request.Builder()
-                .url("$base/download")
-                .header("Referer", base)
-                .header("HX-Current-URL", base)
-                .header("HX-Request", "true")
-                .header("User-Agent", USER_AGENT)
-                .build()
-            noRedirectClient.newCall(req).execute().use { resp ->
-                val target = resp.header("Hx-Redirect")
-                    ?: resp.header("hx-redirect")
-                    ?: resp.header("Location")
-                    ?: return@runCatching null
-                val resolvedUrl = if (target.startsWith("http")) target else "https://buzzheavier.com$target"
-                probeDirectUrlSync(resolvedUrl, mapOf("Referer" to base, "User-Agent" to USER_AGENT))
-                    ?.copy(sourceUrl = url, extractor = "buzzheavier")
+    private fun hasInteractiveCaptcha(html: String): Boolean {
+        val l = html.lowercase()
+        return listOf(
+            "challenges.cloudflare.com/turnstile",
+            "cf-turnstile",
+            "just a moment...",
+            "cf-challenge",
+            "attention required! | cloudflare",
+            "hcaptcha.com/1/api.js",
+            "g-recaptcha",
+        ).any { it in l }
+    }
+
+    internal fun extractBuzzheavierCandidates(body: String, pageUrl: String): List<String> {
+        val base = pageUrl.toHttpUrlOrNull()
+        val out = LinkedHashSet<String>()
+        fun addAbs(raw: String) {
+            val cleaned = raw.replace("&amp;", "&").trim()
+            if (cleaned.isBlank() || cleaned.startsWith("javascript:") || cleaned.startsWith("#")) return
+            val abs = base?.resolve(cleaned)?.toString() ?: cleaned
+            if (abs.startsWith("http://") || abs.startsWith("https://")) out.add(abs)
+        }
+        Regex("""hx-get=["']([^"']*?/download[^"']*)["']""", RegexOption.IGNORE_CASE).findAll(body)
+            .forEach { addAbs(it.groupValues[1]) }
+        Regex("""window\.open\(\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(body)
+            .forEach { m ->
+                val c = m.groupValues[1].trim()
+                if ("/dl/" in c.lowercase() || "download" in c.lowercase() || c.startsWith("/")) addAbs(c)
             }
-        }.getOrNull()
+        Regex("""https?://[^\s"'<>\\]+/dl/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+""", RegexOption.IGNORE_CASE).findAll(body)
+            .forEach { addAbs(it.value) }
+        Regex("""href=["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(body)
+            .forEach { m ->
+                val h = m.groupValues[1]
+                if ("/download" in h.lowercase() || "/dl/" in h.lowercase()) addAbs(h)
+            }
+        Regex("""<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"';\s]+)""", RegexOption.IGNORE_CASE)
+            .find(body)?.groupValues?.getOrNull(1)?.let { addAbs(it) }
+        return out.toList()
+    }
+
+    private fun resolveBuzzheavier(url: String): ProbeResult? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val host = parsed.host.lowercase()
+        val fragmentHint = parsed.fragment?.let {
+            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+        }?.trim().orEmpty()
+        val cleanUrl = url.substringBefore('#').trimEnd('/')
+        val jar = MemoryCookieJar()
+        val sessionClient = httpClient.newBuilder().cookieJar(jar).build()
+        val noRedirectClient = sessionClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        // 1. Direct HTMX /download shortcut for Buzzheavier
+        if ("buzzheavier." in host || "bzzhr." in host) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$cleanUrl/download")
+                    .header("Referer", cleanUrl)
+                    .header("HX-Current-URL", cleanUrl)
+                    .header("HX-Request", "true")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    val target = resp.header("Hx-Redirect")
+                        ?: resp.header("hx-redirect")
+                        ?: resp.header("Location")
+                    if (!target.isNullOrBlank()) {
+                        val resolvedUrl = cleanUrl.toHttpUrlOrNull()?.resolve(target)?.toString()
+                            ?: if (target.startsWith("http")) target else "https://$host$target"
+                        probeDirectUrlSync(resolvedUrl, mapOf("Referer" to cleanUrl, "User-Agent" to USER_AGENT))
+                            ?.let { hit ->
+                                val bestName = if (fragmentHint.contains('.') && (hit.filename == "download" || !hit.filename.contains('.'))) {
+                                    sanitizeFilename(fragmentHint)
+                                } else hit.filename
+                                return hit.copy(sourceUrl = url, filename = bestName, title = bestName.substringBeforeLast('.'), extractor = "buzzheavier")
+                            }
+                    }
+                }
+            }
+        }
+
+        // 2. Non-gated HTML 2-hop extraction (supports fuckingfast.co window.open('/dl/...') & Buzzheavier)
+        val (pageUrl, body) = runCatching {
+            sessionClient.newCall(
+                Request.Builder().url(cleanUrl).header("User-Agent", USER_AGENT).build()
+            ).execute().use { resp ->
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                val fu = resp.request.url.toString()
+                if (!ct.contains("html") && resp.isSuccessful) {
+                    val cd = resp.header("Content-Disposition")
+                    val len = resp.header("Content-Length")?.toLongOrNull()
+                    var fname = extractFilenameFromHeaders(fu, cd, ct)
+                    if (fragmentHint.contains('.') && (cd.isNullOrBlank() || fname == "download" || !fname.contains('.'))) {
+                        fname = sanitizeFilename(fragmentHint)
+                    }
+                    return ProbeResult(
+                        kind = "direct",
+                        url = fu,
+                        sourceUrl = url,
+                        title = fname.substringBeforeLast('.'),
+                        filename = fname,
+                        filesize = len,
+                        extractor = host.substringBefore('.'),
+                        supportsResume = true,
+                        directUrl = fu,
+                        requestHeaders = mapOf("Referer" to cleanUrl, "User-Agent" to USER_AGENT),
+                    )
+                }
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty()
+                    if (hasInteractiveCaptcha(errBody)) {
+                        throw IllegalStateException("$host requires browser human verification — open it in your browser and paste the direct /dl/ link.")
+                    }
+                    return@runCatching fu to ""
+                }
+                fu to resp.body?.string().orEmpty()
+            }
+        }.getOrElse { exc ->
+            if (exc is IllegalStateException) throw exc
+            return null
+        }
+
+        if (body.isBlank()) return null
+        if (hasInteractiveCaptcha(body)) {
+            throw IllegalStateException("$host requires browser human verification — open it in your browser and paste the direct /dl/ link.")
+        }
+
+        val candidates = extractBuzzheavierCandidates(body, pageUrl)
+        for (cand in candidates.take(6)) {
+            val ck = jar.cookieHeaderFor(cand)
+            val hdrs = buildMap {
+                put("Referer", pageUrl)
+                put("User-Agent", USER_AGENT)
+                put("HX-Request", "true")
+                put("HX-Current-URL", pageUrl)
+                if (ck.isNotBlank()) put("Cookie", ck)
+            }
+            val nextTarget = runCatching {
+                noRedirectClient.newCall(
+                    Request.Builder().url(cand).apply { hdrs.forEach { (k, v) -> header(k, v) } }.build()
+                ).execute().use { r2 ->
+                    val redir = r2.header("Hx-Redirect") ?: r2.header("hx-redirect") ?: r2.header("Location")
+                    if (!redir.isNullOrBlank()) {
+                        return@use cand.toHttpUrlOrNull()?.resolve(redir)?.toString() ?: redir
+                    }
+                    val ct2 = r2.header("Content-Type").orEmpty().lowercase()
+                    if (ct2.contains("html")) {
+                        val b2 = r2.body?.string().orEmpty()
+                        if (hasInteractiveCaptcha(b2)) {
+                            throw IllegalStateException("$host requires browser human verification — open it in your browser and paste the direct /dl/ link.")
+                        }
+                        extractBuzzheavierCandidates(b2, r2.request.url.toString())
+                            .firstOrNull { "/dl/" in it.lowercase() && it != cand }
+                    } else if (r2.isSuccessful) {
+                        r2.request.url.toString()
+                    } else null
+                }
+            }.getOrElse { exc ->
+                if (exc is IllegalStateException) throw exc
+                null
+            } ?: continue
+
+            val probeHdrs = buildMap {
+                put("Referer", pageUrl)
+                put("User-Agent", USER_AGENT)
+                if (ck.isNotBlank()) put("Cookie", ck)
+            }
+            probeDirectUrlSync(nextTarget, probeHdrs)?.let { hit ->
+                val bestName = if (fragmentHint.contains('.') && (hit.filename == "download" || !hit.filename.contains('.'))) {
+                    sanitizeFilename(fragmentHint)
+                } else hit.filename
+                return hit.copy(
+                    sourceUrl = url,
+                    title = bestName.substringBeforeLast('.'),
+                    filename = bestName,
+                    extractor = host.substringBefore('.'),
+                )
+            }
+        }
+        return null
     }
 
     private fun resolveKrakenfiles(url: String): ProbeResult? {
@@ -3748,7 +3978,7 @@ object HostResolvers {
                     .url(url)
                     .header("User-Agent", ua)
                     .header("Accept-Encoding", "identity")
-                    .header("Range", "bytes=0-0")
+                    .header("Range", "bytes=0-511")
                 headers.forEach { (k, v) -> if (v.isNotBlank() && !k.equals("User-Agent", true)) getBuilder.header(k, v) }
                 httpClient.newCall(getBuilder.get().build()).execute().use { resp ->
                     val ct = resp.header("Content-Type")
@@ -3759,6 +3989,21 @@ object HostResolvers {
                     val supportsRange = resp.code == 206 || resp.header("Accept-Ranges")?.equals("bytes", ignoreCase = true) == true
                     val finalUrl = resp.request.url.toString()
                     if (resp.isSuccessful && isDirectFileCandidate(finalUrl, ct, cd)) {
+                        val buf = ByteArray(512)
+                        var readTotal = 0
+                        val inp = resp.body?.byteStream()
+                        if (inp != null) {
+                            while (readTotal < buf.size) {
+                                val n = inp.read(buf, readTotal, buf.size - readTotal)
+                                if (n <= 0) break
+                                readTotal += n
+                            }
+                        }
+                        val sample = if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+                        val kind = classifyStreamPayload(finalUrl, ct, sample)
+                        if (kind == StreamKind.HTML || kind == StreamKind.HLS || kind == StreamKind.DASH) {
+                            return@use null
+                        }
                         val fname = extractFilenameFromHeaders(finalUrl, cd, ct)
                         ProbeResult(
                             kind = "direct",

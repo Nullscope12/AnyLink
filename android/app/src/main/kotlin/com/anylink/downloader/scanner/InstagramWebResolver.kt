@@ -238,19 +238,32 @@ object InstagramWebResolver {
                     webView.loadUrl(cleanUrl)
                 }
             }
-            foundProbe.get() ?: capturedMp4s.firstOrNull()?.let { mp4 ->
-                ProbeResult(
-                    kind = "direct",
-                    url = mp4,
-                    sourceUrl = cleanUrl,
-                    title = "instagram_reel",
-                    filename = "instagram_reel.mp4",
-                    extractor = "instagram",
-                    supportsResume = true,
-                    directUrl = mp4,
-                    requestHeaders = mapOf("Referer" to "https://www.instagram.com/", "User-Agent" to HostResolvers.USER_AGENT),
-                )
-            }
+            foundProbe.get() ?: capturedMp4s
+                .sortedByDescending { u ->
+                    val l = u.lowercase()
+                    when {
+                        "audio" in l || "_dashinit" in l -> 0
+                        ".mp4" in l -> 10
+                        else -> 5
+                    }
+                }
+                .firstOrNull()?.let { mp4 ->
+                    val sc = Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""").find(lastUrlRef.get())?.groupValues?.getOrNull(1)
+                        ?: Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""").find(cleanUrl)?.groupValues?.getOrNull(1)
+                        ?: "reel"
+                    val label = "instagram_$sc"
+                    ProbeResult(
+                        kind = "direct",
+                        url = mp4,
+                        sourceUrl = cleanUrl,
+                        title = label,
+                        filename = "$label.mp4",
+                        extractor = "instagram",
+                        supportsResume = true,
+                        directUrl = mp4,
+                        requestHeaders = mapOf("Referer" to "https://www.instagram.com/", "User-Agent" to HostResolvers.USER_AGENT),
+                    )
+                }
         } finally {
             runCatching {
                 webView.stopLoading()

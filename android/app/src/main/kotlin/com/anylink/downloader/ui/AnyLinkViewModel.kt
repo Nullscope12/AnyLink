@@ -321,7 +321,7 @@ class AnyLinkViewModel(application: Application) : AndroidViewModel(application)
             url = session.sourceUrl,
             mode = if (session.isVideo) DownloadMode.VIDEO else DownloadMode.AUDIO_MP3,
             customTitle = session.title,
-            directUrl = if (!session.isHls && session.megaSpec == null && session.isVideo && session.extractor.lowercase() in setOf("direct", "gofile", "buzzheavier", "krakenfiles", "terabox", "mediafire", "pixeldrain", "workupload", "filebin", "bunkr", "qiwi", "send.cm", "sendspace", "streamtape", "1fichier", "yandex", "wetransfer", "swisstransfer", "upload.ee", "fileditch", "vikingfile", "akirabox", "mixdrop", "voe", "html_extractor")) session.streamUrl else null,
+            directUrl = if (!session.isHls && session.megaSpec == null && session.isVideo && session.extractor.lowercase() in setOf("direct", "gofile", "buzzheavier", "krakenfiles", "terabox", "mediafire", "pixeldrain", "hubcloud", "hubdrive", "4khdhub", "gdflix", "filepress", "workupload", "filebin", "bunkr", "qiwi", "send.cm", "sendspace", "streamtape", "1fichier", "yandex", "wetransfer", "swisstransfer", "upload.ee", "fileditch", "vikingfile", "akirabox", "mixdrop", "voe", "html_extractor")) session.streamUrl else null,
             engine = if (session.megaSpec != null) "MEGA" else "auto",
             requestHeaders = session.requestHeaders,
             megaSpec = session.megaSpec,

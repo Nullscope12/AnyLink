@@ -434,10 +434,11 @@ object LinkEngine {
         return listOf(
             "youtube.com", "youtu.be", "x.com", "twitter.com", "t.co",
             "instagram.com", "instagr.am", "threads.net", "threads.com",
-            "tiktok.com", "facebook.com", "fb.watch", "vimeo.com",
+            "tiktok.com", "facebook.com", "fb.watch", "fb.com", "fb.gg", "vimeo.com",
             "dailymotion.com", "dai.ly", "pinterest.", "pin.it",
-            "bilibili.com", "b23.tv", "douyin.com", "kuaishou.com",
+            "bilibili.com", "bilibili.tv", "b23.tv", "douyin.com", "kuaishou.com",
             "reddit.com", "redd.it", "twitch.tv", "soundcloud.com",
+            "rumble.com", "streamable.com", "ok.ru", "vk.com", "vkvideo.ru",
         ).any { it in host }
     }
 
@@ -497,6 +498,7 @@ object LinkEngine {
         context: Context,
         rawUrl: String,
         teraboxNdus: String = "",
+        refererHint: String? = null,
     ): ProbeResult = withContext(Dispatchers.IO) {
         val origUrl = rawUrl.trim()
         require(origUrl.startsWith("http://") || origUrl.startsWith("https://")) {
@@ -504,10 +506,40 @@ object LinkEngine {
         }
         val url = HostResolvers.rewriteShareUrl(origUrl)
 
-        // 1. Fast native platform & cloud resolvers (TeraBox, X/Twitter, Pinterest, Vimeo, Dailymotion, GoFile, Buzzheavier, Krakenfiles, Pixeldrain .com/.dev/.net)
+        // 1. Dedicated cloud-host & multi-server resolver (HubCloud, HubDrive, 4KHDHub, GreenMotors, Pixeldrain .com/.dev/.net HTTP 451 check, VidBox, GDFlix, FilePress)
+        CloudHostResolver.resolve(url)?.let { return@withContext it.copy(sourceUrl = origUrl) }
+
+        // 1a. Fast native platform & cloud resolvers (TeraBox, X/Twitter, Pinterest, Vimeo, Dailymotion, GoFile, Buzzheavier, Krakenfiles, etc.)
         HostResolvers.probeSpecialHost(url, teraboxNdus, context)?.let { return@withContext it }
 
-        // 1a. SPA movie aggregator embed routing (e.g., CineJoy -> player iframe -> WebView stream capture)
+        // 1a-i. Known streaming embed players (e.g., VidBox Flux/Crate servers) -> skip slow yt-dlp, extract HTML or WebView stream directly
+        if (CloudHostResolver.isEmbedPlayerHost(url)) {
+            HostResolvers.extractHtmlMediaCandidateSync(url, referer = refererHint)?.let {
+                return@withContext it.copy(sourceUrl = origUrl)
+            }
+            val sniffedEmbed = SiteVideoScanner.scanPage(context, url, timeoutMs = 18_000L, initialReferer = refererHint)
+            for (item in sniffedEmbed.take(4)) {
+                val insp = HostResolvers.inspectStreamUrl(item.url, item.requestHeaders)
+                if (insp.kind == HostResolvers.StreamKind.HLS || insp.kind == HostResolvers.StreamKind.DASH || insp.kind == HostResolvers.StreamKind.MEDIA) {
+                    val cleanTitle = HostResolvers.sanitizeFilename(item.title, "stream")
+                    return@withContext ProbeResult(
+                        kind = "video",
+                        url = insp.finalUrl,
+                        sourceUrl = origUrl,
+                        title = cleanTitle.substringBeforeLast('.'),
+                        filename = "${cleanTitle.substringBeforeLast('.')}.mp4",
+                        filesize = item.sizeBytes.takeIf { it > 0L },
+                        extractor = "webview_sniffer",
+                        supportsResume = insp.kind == HostResolvers.StreamKind.MEDIA,
+                        directUrl = if (insp.kind == HostResolvers.StreamKind.MEDIA) insp.finalUrl else null,
+                        requestHeaders = HostResolvers.withOriginIfNeeded(item.requestHeaders),
+                    )
+                }
+            }
+            throw IllegalStateException("This streaming server didn't return a playable stream — try another server from the list or Site Scanner (Beta).")
+        }
+
+        // 1a-ii. SPA movie aggregator embed routing (e.g., CineJoy -> player iframe -> WebView stream capture)
         val embedCands = HostResolvers.resolveCineJoyEmbedCandidates(url)
         if (embedCands.isNotEmpty()) {
             for ((embedUrl, embedRef) in embedCands.take(3)) {
@@ -761,7 +793,8 @@ object LinkEngine {
 
         val cachedObj = probeJsonCache[rawUrl]?.takeIf { System.currentTimeMillis() - it.first < PROBE_CACHE_TTL_MS }?.second
             ?: probeJsonCache[HostResolvers.rewriteShareUrl(rawUrl)]?.takeIf { System.currentTimeMillis() - it.first < PROBE_CACHE_TTL_MS }?.second
-        val probe = cachedObj?.let { parseYtDlpProbe(rawUrl, it) } ?: probeUrl(context, rawUrl, teraboxNdus)
+        val probe = cachedObj?.let { parseYtDlpProbe(rawUrl, it) }
+            ?: probeUrl(context, rawUrl, teraboxNdus, refererHint = overrideHeaders["Referer"])
         if (!probe.megaSpec.isNullOrBlank() && probe.extractor == "MEGA") {
             val localUrl = MegaStreamProxy.startProxy(probe.megaSpec)
             val ext = probe.filename.substringAfterLast('.', "").lowercase()
@@ -861,6 +894,35 @@ object LinkEngine {
                 fallbackStreamUrl = probe.alternateStreamUrl,
                 fallbackHeaders = probe.requestHeaders,
                 fallbackIsHls = probe.alternateStreamUrl != null,
+            )
+        }
+
+        if (CloudHostResolver.isEmbedPlayerHost(probe.url)) {
+            val embedProbe = probeUrl(
+                context = context,
+                rawUrl = probe.url,
+                teraboxNdus = teraboxNdus,
+                refererHint = probe.requestHeaders["Referer"] ?: overrideHeaders["Referer"],
+            )
+            val playHdrs = HostResolvers.withOriginIfNeeded(embedProbe.requestHeaders)
+            val insp = HostResolvers.inspectStreamUrl(embedProbe.url, playHdrs)
+            val finalUrl = if (insp.kind != HostResolvers.StreamKind.DEAD) insp.finalUrl else embedProbe.url
+            val isHls = insp.kind == HostResolvers.StreamKind.HLS || ".m3u8" in finalUrl.lowercase()
+            val isDash = insp.kind == HostResolvers.StreamKind.DASH || ".mpd" in finalUrl.lowercase()
+            return@withContext StreamSession(
+                streamUrl = finalUrl,
+                sourceUrl = rawUrl,
+                title = overrideTitle ?: probe.title,
+                extractor = embedProbe.extractor,
+                isVideo = !audioOnly,
+                isHls = isHls,
+                mimeType = when {
+                    isHls -> "application/x-mpegURL"
+                    isDash -> "application/dash+xml"
+                    else -> null
+                },
+                thumbnail = probe.thumbnail,
+                requestHeaders = playHdrs,
             )
         }
 

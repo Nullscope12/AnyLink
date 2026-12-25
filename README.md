@@ -1,34 +1,90 @@
-# AnyLink — Universal Video, MP3 & Direct File Downloader
+<div align="center">
 
-AnyLink is a cross-platform universal downloader for **Windows Desktop** and **Android**, supporting 1000+ video/audio platforms (`yt-dlp` + `FFmpeg` + `curl_cffi` TLS impersonation), cloud file hosts (MEGA, MediaFire, Gofile, TeraBox, Pixeldrain, Yandex Disk, WeTransfer, SwissTransfer, etc.), and direct resumable HTTP/HTTPS downloads with Turbo multi-thread pause & resume.
+<img src="desktop/assets/anylink.png" alt="AnyLink Logo" width="96" height="96" />
+
+# AnyLink
+
+**Paste a link. Stream it instantly or download it at full speed.**
+
+A clean, cross-platform universal downloader and inline media player for **Windows**, **Android**, and the **Web**.
+
+[![Latest Release](https://img.shields.io/github/v/release/Nullscope12/AnyLink?style=for-the-badge&color=0ea5e9&label=Latest)](https://github.com/Nullscope12/AnyLink/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nullscope12/AnyLink/releases/latest)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Nullscope12/AnyLink/releases/latest)
+
+[Download Latest](https://github.com/Nullscope12/AnyLink/releases/latest) · [Features](#-highlights) · [Platforms](#-supported-links) · [Run From Source](#-for-developers)
+
+</div>
+
+---
 
 ## Downloads
-Grab the latest release from [GitHub Releases](https://github.com/Nullscope12/AnyLink/releases/latest):
-- **Windows Desktop Installer**: `AnyLink-Setup-v1.0.3.exe` (self-contained — bundles Python runtime, `yt-dlp`, `curl_cffi`, `gallery-dl`, `streamlink`, `FFmpeg`, `FFprobe`, and auto-installs Microsoft Edge WebView2 Runtime if missing)
-- **Android APK (`arm64-v8a`)**: `AnyLink-Android-arm64.apk` (most modern phones)
-- **Android APK (`armeabi-v7a`)**: `AnyLink-Android-armv7.apk` (older 32-bit ARM phones)
 
-## Key Features
-- **Universal Link & Playlist Support**: YouTube, Instagram (Reels, Posts, Carousels, Share links), X/Twitter, Pinterest, Threads, TikTok, Vimeo, Dailymotion, Bilibili, Douyin, Kuaishou, SoundCloud, and more.
-- **Cloud & File-Host Folder Pickers**: MEGA.nz (recursive nested folders & parallel AES-128-CTR decryption), MediaFire, Gofile, Pixeldrain (`.com`/`.dev`/`.net`), TeraBox, Yandex Disk, WeTransfer, SwissTransfer, Filebin, and more.
-- **Inline Streaming Player**: Stream videos & audio directly inside the app (HLS, DASH, progressive MP4, MEGA proxy) with MX-style gesture controls on Android.
-- **Turbo Multi-Thread Downloads & Auto-Resume**: Parallel HTTP/1.1 `Range` streams, natural numeric sorting, sliding speed smoothing, and automatic network-change resume.
-- **Chrome / Edge Companion Extension**: Located in `extension/` — load unpacked in `chrome://extensions` or `edge://extensions`.
+Get the latest builds from **[GitHub Releases (v1.0.4)](https://github.com/Nullscope12/AnyLink/releases/tag/v1.0.4)**:
 
-## Running From Source (PC)
+| Platform | File | Notes |
+| :--- | :--- | :--- |
+| **Windows (64-bit)** | [`AnyLink-Setup-v1.0.4.exe`](https://github.com/Nullscope12/AnyLink/releases/download/v1.0.4/AnyLink-Setup-v1.0.4.exe) | Self-contained installer — bundles runtime dependencies & auto-installs WebView2 if needed |
+| **Android (`arm64-v8a`)** | [`AnyLink-Android-arm64.apk`](https://github.com/Nullscope12/AnyLink/releases/latest/download/AnyLink-Android-arm64.apk) | Recommended for modern phones (~76 MB) |
+| **Android (`armeabi-v7a`)** | [`AnyLink-Android-armv7.apk`](https://github.com/Nullscope12/AnyLink/releases/latest/download/AnyLink-Android-armv7.apk) | For older 32-bit ARM phones (~69 MB) |
+
+> **Built-in fast updates (Android):** Check the bell icon in the top-right corner of the app to download & verify new releases automatically over parallel HTTP/1.1 connections with SHA-256 verification and resume support.
+
+---
+
+## Highlights
+
+| | Feature | What You Get |
+| :--- | :--- | :--- |
+| **Auto-Detect** | Instant Analysis | Paste any link and AnyLink automatically detects format, size, folders, and available servers — no manual steps. |
+| **Turbo Speed** | Parallel Downloads | Up to **16× concurrent HTTP/1.1 streams** with adaptive host throttling and automatic resume when your network drops or switches. |
+| **Watch First** | Inline Streaming | Stream videos and audio right inside the app (HLS, DASH, MP4, audio) with MX-style swipe controls on Android and smart recovery on desktop/web. |
+| **Pick What You Need** | Folder & Server Pickers | Browse nested cloud folders, playlists, quality tiers, and mirror servers in a clean collapsible tree before downloading. |
+| **One App, Everywhere** | Cross-Platform | Native Windows tray app with clipboard watcher, lightweight split Android APKs, local Web UI, and a Chrome/Edge companion extension. |
+
+---
+
+## Supported Links
+
+- **Video & Social:** YouTube, Instagram (Reels, Posts, Carousels), X / Twitter, Facebook, Pinterest, Threads, TikTok, Vimeo, Dailymotion, Bilibili, Douyin, Kuaishou, SoundCloud, and 1000+ other sites via `yt-dlp`.
+- **Cloud & File Hosts:** MEGA, Gofile, MediaFire, Pixeldrain (`.com`/`.dev`/`.net`), TeraBox, Yandex Disk, WeTransfer, SwissTransfer, Buzzheavier, FuckingFast, HubCloud, HubDrive, 4KHDHub, VidBox, and more.
+- **Direct & Streams:** Resumable HTTP/HTTPS files, HLS (`.m3u8`), DASH (`.mpd`), and an optional **Site Video Scanner (Beta)** for dynamic web pages.
+
+> **Note:** AnyLink works with public, open links. It does not bypass DRM, paywalls, private login-only content, takedowns, or human-verification/CAPTCHA checks.
+
+---
+
+## For Developers
+
+<details>
+<summary><b>Run Web App / PC Backend From Source</b></summary>
+
 ```powershell
 python start.py
 ```
 Or double-click **`Start AnyLink.bat`**.
 
-## Packaging (Windows Installer)
+</details>
+
+<details>
+<summary><b>Package Windows Installer</b></summary>
+
 ```powershell
 python desktop/build_windows.py
 ```
-Builds `dist/AnyLink/AnyLink.exe` via PyInstaller and compiles `dist/AnyLink-Setup-v<version>.exe` via Inno Setup 6.
+Outputs the portable bundle in `dist/AnyLink/` and the installer in `dist/AnyLink-Setup-v<version>.exe`.
 
-## Building & Publishing Android OTA Updates
-```powershell
-python push_update.py --bump --notes "Release notes"
-```
-Requires a `GITHUB_TOKEN` in `.release.env` (never committed).
+</details>
+
+<details>
+<summary><b>Chrome / Edge Companion Extension</b></summary>
+
+Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
+
+</details>
+
+---
+
+<div align="center">
+  <sub>Built for fast, fuss-free downloads across desktop and mobile.</sub>
+</div>

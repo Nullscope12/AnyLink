@@ -27,6 +27,9 @@ import {
   Radar,
   Trash2,
   Play,
+  Folder,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react'
 import { formatBytes, formatDuration } from '../utils/format'
 
@@ -112,10 +115,11 @@ export default function LinkComposer({
   const [trimEnd, setTrimEnd] = useState('')
   const [downloadSubtitles, setDownloadSubtitles] = useState(false)
   const [saveThumbnail, setSaveThumbnail] = useState(false)
-  const [turboThreads, setTurboThreads] = useState(defaultTurboThreads || 8)
+  const [turboThreads, setTurboThreads] = useState(defaultTurboThreads || 16)
 
-  // Playlist selection
+  // Playlist / Folder selection
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState(new Set())
+  const [expandedFolders, setExpandedFolders] = useState(new Set())
   const fileInputRef = useRef(null)
   const probeSeqRef = useRef(0)
   const lastAnalyzedUrlRef = useRef('')
@@ -142,7 +146,7 @@ export default function LinkComposer({
           : result.title || result.filename || ''
       )
       setMp3Bitrate(defaultMp3Bitrate || '320')
-      setTurboThreads(defaultTurboThreads || 8)
+      setTurboThreads(defaultTurboThreads || 16)
       setTrimStart('')
       setTrimEnd('')
       setDownloadSubtitles(false)
@@ -152,8 +156,12 @@ export default function LinkComposer({
         setSelectedPlaylistIds(
           new Set(result.playlist_entries.map((entry) => entry.id))
         )
+        setExpandedFolders(
+          new Set(result.playlist_entries.map((entry) => entry.folder_path || 'Files'))
+        )
       } else {
         setSelectedPlaylistIds(new Set())
+        setExpandedFolders(new Set())
       }
 
       if (result.kind === 'direct') {
@@ -245,7 +253,7 @@ export default function LinkComposer({
         url: trimmed,
         mode: 'video',
         mp3_bitrate: defaultMp3Bitrate || '320',
-        turbo_threads: defaultTurboThreads || 8,
+        turbo_threads: defaultTurboThreads || 16,
       })
       setUrl('')
       setProbe(null)
@@ -299,33 +307,39 @@ export default function LinkComposer({
           (f) => f.format_id === selectedFormatId
         )
         for (const entry of chosenEntries) {
-          const isDirectShare = probe.kind === 'direct'
+          const entryIsDirect = Boolean(entry.is_direct) || (probe.kind === 'direct' && !['hubcloud', 'hubdrive', '4khdhub', 'gdflix', 'filepress', 'vcloud', 'fastdl', 'vidbox'].includes((probe.extractor || '').toLowerCase()) && entry.is_direct !== false)
+          const entryMode = mode === 'audio_mp3' ? 'audio_mp3' : entryIsDirect ? 'direct' : 'video'
           await onStartDownload({
             url: entry.url,
             source_url: probe.source_url,
-            request_headers: probe.request_headers || {},
-            mode: isDirectShare && mode !== 'audio_mp3' ? 'direct' : mode,
-            kind: probe.kind || 'media',
-            format_id: mode === 'video' ? selectedFormatId : undefined,
+            request_headers:
+              entry.request_headers && Object.keys(entry.request_headers).length
+                ? entry.request_headers
+                : probe.request_headers || {},
+            mode: entryMode,
+            kind: entryIsDirect ? 'direct' : 'media',
+            format_id: entryMode === 'video' ? selectedFormatId : undefined,
             quality_label:
-              mode === 'audio_mp3'
+              entryMode === 'audio_mp3'
                 ? `MP3 ${mp3Bitrate}k`
-                : isDirectShare
+                : entryIsDirect
                   ? 'Direct File'
                   : selectedFmt?.resolution || 'Best',
             mp3_bitrate: mp3Bitrate,
             title: entry.title,
             filename:
-              mode === 'audio_mp3'
+              entryMode === 'audio_mp3'
                 ? `${entry.title.replace(/\.[^.]+$/, '')}.mp3`
-                : isDirectShare
+                : entryIsDirect
                   ? entry.title
-                  : `${entry.title}.mp4`,
+                  : `${entry.title.replace(/\.(mp4|mkv|webm)$/i, '')}.mp4`,
             thumbnail: entry.thumbnail || probe.thumbnail,
-            extractor: probe.extractor,
-            download_subtitles: mode === 'video' && downloadSubtitles,
+            total_bytes: entry.filesize || undefined,
+            extractor: entryIsDirect ? probe.extractor : 'auto',
+            download_subtitles: entryMode === 'video' && downloadSubtitles,
             save_thumbnail: saveThumbnail,
-            stream_meta: probe.stream_meta || {},
+            turbo_threads: entryIsDirect ? turboThreads : 1,
+            stream_meta: entry.stream_meta && Object.keys(entry.stream_meta).length ? entry.stream_meta : probe.stream_meta || {},
           })
         }
         setUrl('')
@@ -529,7 +543,7 @@ export default function LinkComposer({
             { id: 'single', label: 'Single Link / Playlist', icon: Link2 },
             { id: 'batch', label: 'Batch Multi-Link', icon: Layers },
             ...(siteScannerEnabled
-              ? [{ id: 'scan', label: 'Scan Site Videos', icon: Radar }]
+              ? [{ id: 'scan', label: 'Scan Site Videos', badge: 'BETA', icon: Radar }]
               : []),
           ].map((tab) => {
             const Icon = tab.icon
@@ -554,6 +568,18 @@ export default function LinkComposer({
                 )}
                 <Icon className="h-3.5 w-3.5 relative z-10" />
                 <span className="relative z-10">{tab.label}</span>
+                {tab.badge && (
+                  <span
+                    className="relative z-10 ml-0.5 rounded px-1 py-[1px] text-[9px] font-bold tracking-wider uppercase border"
+                    style={{
+                      background: active ? 'rgba(255,255,255,0.2)' : 'rgba(245,158,11,0.16)',
+                      borderColor: active ? 'rgba(255,255,255,0.35)' : 'rgba(245,158,11,0.45)',
+                      color: active ? '#fff' : 'var(--warning)',
+                    }}
+                  >
+                    {tab.badge}
+                  </span>
+                )}
               </button>
             )
           })}
@@ -1543,94 +1569,228 @@ export default function LinkComposer({
                   )}
                 </AnimatePresence>
 
-                {/* Playlist Track Picker */}
-                {probe.is_playlist && probe.playlist_entries?.length > 0 && (
-                  <div
-                    className="rounded-xl border p-3 space-y-2"
-                    style={{
-                      background: 'var(--bg-input)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span
-                        className="font-semibold"
-                        style={{ color: 'var(--text-primary)' }}
-                      >
-                        Playlist Tracks ({selectedPlaylistIds.size}/
-                        {probe.playlist_entries.length} selected)
-                      </span>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSelectedPlaylistIds(
-                              new Set(probe.playlist_entries.map((e) => e.id))
-                            )
-                          }
-                          className="underline cursor-pointer"
-                          style={{ color: 'var(--accent-2)' }}
+                {/* Playlist / Folder / Streaming Server Picker */}
+                {probe.is_playlist && probe.playlist_entries?.length > 0 && (() => {
+                  const videoExtRe = /\.(mp4|mkv|webm|mov|avi|m4v|ts|3gp|flv)$/i
+                  const playableExtRe = /\.(mp4|mkv|webm|mov|avi|m4v|ts|3gp|flv|mp3|m4a|aac|ogg|opus|flac|wav)$/i
+                  const extLower = (probe.extractor || '').toLowerCase()
+                  const isStreamServerList = extLower === 'vidbox'
+                  const hasFolders = probe.playlist_entries.some((e) => Boolean(e.folder_path))
+                  const isFileCollection =
+                    !isStreamServerList &&
+                    (hasFolders ||
+                      probe.kind === 'direct' ||
+                      [
+                        'gofile', 'mediafire', 'mega', 'pixeldrain', 'hubcloud', 'hubdrive',
+                        '4khdhub', 'gdflix', 'filepress', 'vcloud', 'fastdl', 'terabox',
+                      ].includes(extLower))
+                  const videoOnlyEntries = probe.playlist_entries.filter((e) =>
+                    videoExtRe.test(e.title || '')
+                  )
+                  const showVideosBtn =
+                    videoOnlyEntries.length > 0 &&
+                    videoOnlyEntries.length < probe.playlist_entries.length
+                  const groupedMap = new Map()
+                  for (const entry of probe.playlist_entries) {
+                    const key = entry.folder_path || 'Files'
+                    if (!groupedMap.has(key)) groupedMap.set(key, [])
+                    groupedMap.get(key).push(entry)
+                  }
+                  const groups = Array.from(groupedMap.entries()).sort((a, b) =>
+                    (a[0] === 'Files' ? '' : a[0]).localeCompare(b[0] === 'Files' ? '' : b[0])
+                  )
+                  const headingLabel = isStreamServerList
+                    ? 'Streaming Servers'
+                    : isFileCollection
+                      ? 'Files & Folders'
+                      : 'Playlist Tracks'
+                  let rowNum = 0
+
+                  return (
+                    <div
+                      className="rounded-xl border p-3 space-y-2"
+                      style={{
+                        background: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span
+                          className="font-semibold"
+                          style={{ color: 'var(--text-primary)' }}
                         >
-                          Select All
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPlaylistIds(new Set())}
-                          className="underline cursor-pointer"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          None
-                        </button>
+                          {headingLabel} ({selectedPlaylistIds.size}/
+                          {probe.playlist_entries.length} selected)
+                        </span>
+                        <div className="flex gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPlaylistIds(
+                                new Set(probe.playlist_entries.map((e) => e.id))
+                              )
+                            }
+                            className="underline cursor-pointer"
+                            style={{ color: 'var(--accent-2)' }}
+                          >
+                            All
+                          </button>
+                          {showVideosBtn && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedPlaylistIds(
+                                  new Set(videoOnlyEntries.map((e) => e.id))
+                                )
+                              }
+                              className="underline cursor-pointer"
+                              style={{ color: 'var(--success)' }}
+                            >
+                              Videos
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPlaylistIds(new Set())}
+                            className="underline cursor-pointer"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            None
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="max-h-60 overflow-y-auto space-y-1 pr-1">
+                        {groups.map(([folderLabel, entries]) => {
+                          const isExpanded = !hasFolders || expandedFolders.has(folderLabel)
+                          const allChecked = entries.every((e) => selectedPlaylistIds.has(e.id))
+                          return (
+                            <div key={folderLabel} className="space-y-0.5">
+                              {hasFolders && (
+                                <div className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 bg-white/5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedPlaylistIds((prev) => {
+                                        const next = new Set(prev)
+                                        entries.forEach((e) => {
+                                          if (allChecked) next.delete(e.id)
+                                          else next.add(e.id)
+                                        })
+                                        return next
+                                      })
+                                    }}
+                                    className="cursor-pointer shrink-0"
+                                  >
+                                    {allChecked ? (
+                                      <CheckSquare className="h-4 w-4" style={{ color: 'var(--accent-2)' }} />
+                                    ) : (
+                                      <Square className="h-4 w-4" style={{ color: 'var(--text-muted)' }} />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExpandedFolders((prev) => {
+                                        const next = new Set(prev)
+                                        if (next.has(folderLabel)) next.delete(folderLabel)
+                                        else next.add(folderLabel)
+                                        return next
+                                      })
+                                    }}
+                                    className="flex items-center gap-1.5 flex-1 min-w-0 text-left text-xs font-semibold cursor-pointer"
+                                    style={{ color: 'var(--text-primary)' }}
+                                  >
+                                    <Folder className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--warning)' }} />
+                                    <span className="truncate">{folderLabel} ({entries.length})</span>
+                                    {isExpanded ? (
+                                      <ChevronDown className="h-3.5 w-3.5 shrink-0 ml-auto opacity-70" />
+                                    ) : (
+                                      <ChevronRight className="h-3.5 w-3.5 shrink-0 ml-auto opacity-70" />
+                                    )}
+                                  </button>
+                                </div>
+                              )}
+                              {isExpanded &&
+                                entries.map((entry) => {
+                                  rowNum += 1
+                                  const checked = selectedPlaylistIds.has(entry.id)
+                                  const canWatch =
+                                    Boolean(onStreamInline) &&
+                                    (isStreamServerList ||
+                                      playableExtRe.test(entry.title || '') ||
+                                      !entry.title?.includes('.') ||
+                                      (!entry.is_direct && !isFileCollection))
+                                  return (
+                                    <div
+                                      key={entry.id}
+                                      className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-white/5 ${hasFolders ? 'ml-4' : ''}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => togglePlaylistItem(entry.id)}
+                                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                                      >
+                                        {checked ? (
+                                          <CheckSquare className="h-4 w-4 shrink-0" style={{ color: 'var(--accent-2)' }} />
+                                        ) : (
+                                          <Square className="h-4 w-4 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                                        )}
+                                        {!hasFolders && (
+                                          <span className="font-mono-num w-5 shrink-0 opacity-60" style={{ color: 'var(--text-muted)' }}>
+                                            {rowNum}.
+                                          </span>
+                                        )}
+                                        <span className="flex-1 truncate" style={{ color: 'var(--text-primary)' }} title={entry.title}>
+                                          {entry.title}
+                                        </span>
+                                        {entry.filesize > 0 && (
+                                          <span className="font-mono-num opacity-70 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                            {formatBytes(entry.filesize)}
+                                          </span>
+                                        )}
+                                        {entry.duration && !entry.filesize && (
+                                          <span className="font-mono-num opacity-70 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                                            {formatDuration(entry.duration)}
+                                          </span>
+                                        )}
+                                      </button>
+                                      {canWatch && (
+                                        <button
+                                          type="button"
+                                          disabled={streaming}
+                                          onClick={() =>
+                                            handleStreamNow({
+                                              url: entry.url,
+                                              audioOnly: mode === 'audio_mp3',
+                                              directTarget:
+                                                entry.is_direct || (entry.url || '').includes('.m3u8')
+                                                  ? entry.url
+                                                  : null,
+                                              title: entry.title,
+                                              requestHeaders:
+                                                entry.request_headers && Object.keys(entry.request_headers).length
+                                                  ? entry.request_headers
+                                                  : probe.request_headers || {},
+                                            })
+                                          }
+                                          className="p-1.5 rounded-lg hover:bg-white/10 shrink-0 cursor-pointer disabled:opacity-50"
+                                          style={{ color: 'var(--accent-1)' }}
+                                          title={`Play ${entry.title}`}
+                                        >
+                                          <Play className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )
+                                })}
+                            </div>
+                          )
+                        })}
                       </div>
                     </div>
-
-                    <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
-                      {probe.playlist_entries.map((entry, idx) => {
-                        const checked = selectedPlaylistIds.has(entry.id)
-                        return (
-                          <button
-                            key={entry.id}
-                            type="button"
-                            onClick={() => togglePlaylistItem(entry.id)}
-                            className="w-full flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-white/5 cursor-pointer"
-                          >
-                            {checked ? (
-                              <CheckSquare
-                                className="h-4 w-4 shrink-0"
-                                style={{ color: 'var(--accent-2)' }}
-                              />
-                            ) : (
-                              <Square
-                                className="h-4 w-4 shrink-0"
-                                style={{ color: 'var(--text-muted)' }}
-                              />
-                            )}
-                            <span
-                              className="font-mono-num w-5 shrink-0 opacity-60"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              {idx + 1}.
-                            </span>
-                            <span
-                              className="flex-1 truncate"
-                              style={{ color: 'var(--text-primary)' }}
-                            >
-                              {entry.title}
-                            </span>
-                            {entry.duration && (
-                              <span
-                                className="font-mono-num opacity-70 shrink-0"
-                                style={{ color: 'var(--text-muted)' }}
-                              >
-                                {formatDuration(entry.duration)}
-                              </span>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
+                  )
+                })()}
 
                 {/* Quality / Bitrate Pills + Download Button */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
@@ -1751,7 +1911,14 @@ export default function LinkComposer({
                       )}
                       <span>
                         {probe.is_playlist
-                          ? `Download Selected (${selectedPlaylistIds.size})`
+                          ? (() => {
+                              const tot = probe.playlist_entries
+                                .filter((e) => selectedPlaylistIds.has(e.id))
+                                .reduce((acc, e) => acc + (e.filesize || 0), 0)
+                              return tot > 0
+                                ? `Download (${selectedPlaylistIds.size} · ${formatBytes(tot)})`
+                                : `Download Selected (${selectedPlaylistIds.size})`
+                            })()
                           : mode === 'audio_mp3'
                             ? 'Download MP3'
                             : 'Start Download'}

@@ -51,6 +51,74 @@ KNOWN_MEDIA_IFRAME_HOSTS = (
 )
 
 
+def is_pixeldrain_host(host: str) -> bool:
+    h = (host or "").lower()
+    return (
+        h == "pixeldrain.com"
+        or h.endswith(".pixeldrain.com")
+        or h == "pixeldrain.dev"
+        or h.endswith(".pixeldrain.dev")
+        or h == "pixeldrain.net"
+        or h.endswith(".pixeldrain.net")
+    )
+
+
+def with_origin_if_needed(
+    headers: Optional[dict[str, str]],
+    referer_fallback: Optional[str] = None,
+) -> dict[str, str]:
+    out = {k: v for k, v in (headers or {}).items() if v}
+    if not any(k.lower() == "user-agent" for k in out):
+        out["User-Agent"] = USER_AGENT
+    ref = next((v for k, v in out.items() if k.lower() == "referer"), None)
+    if not ref and referer_fallback and referer_fallback.startswith(("http://", "https://")):
+        out["Referer"] = referer_fallback
+        ref = referer_fallback
+    if ref and not any(k.lower() == "origin" for k in out):
+        pu = urlparse(ref)
+        if pu.scheme in ("http", "https") and pu.hostname:
+            default_port = (pu.scheme == "https" and pu.port == 443) or (pu.scheme == "http" and pu.port == 80) or pu.port is None
+            out["Origin"] = f"{pu.scheme}://{pu.hostname}" if default_port else f"{pu.scheme}://{pu.hostname}:{pu.port}"
+    return out
+
+
+def classify_stream_bytes(url: str, content_type: Optional[str], sample: bytes) -> str:
+    """Classify URL bytes into 'hls', 'dash', 'html', or 'media' using content magic first."""
+    mime = (content_type or "").split(";")[0].strip().lower()
+    head = (sample or b"")[:512].decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n")
+    head_low = head.lower()
+    if head.upper().startswith("#EXTM3U") or ("#EXT-X-" in head and "TARGETDURATION" in head):
+        return "hls"
+    if head_low.startswith("<mpd") or (head_low.startswith("<?xml") and "<mpd" in head_low) or "urn:mpeg:dash:schema:mpd" in head_low:
+        return "dash"
+    if head_low.startswith(("<!doctype html", "<html", "<head", "<body", "<script")) or ("<html" in head_low and "</html>" in head_low):
+        return "html"
+    if "mpegurl" in mime:
+        return "hls"
+    if "dash+xml" in mime:
+        return "dash"
+    if mime in ("text/html", "application/xhtml+xml"):
+        return "html"
+    if len(sample) >= 8 and sample[4:8] == b"ftyp":
+        return "media"
+    if len(sample) >= 4 and sample[:4] == b"\x1aE\xdf\xa3":
+        return "media"
+    if len(sample) >= 3 and sample[:3] in (b"FLV", b"ID3"):
+        return "media"
+    if len(sample) >= 189 and sample[0] == 0x47 and sample[188] == 0x47:
+        return "media"
+    if mime.startswith(("video/", "audio/")):
+        return "media"
+    low_path = urlparse(url).path.lower()
+    if low_path.endswith(".m3u8") or "type=m3u8" in url.lower() or "mime=m3u8" in url.lower():
+        return "hls"
+    if low_path.endswith(".mpd"):
+        return "dash"
+    if head.startswith("{") and any(tok in head_low for tok in ('"error"', '"message"', '"status"')):
+        return "html"
+    return "media"
+
+
 def rewrite_share_url(url: str) -> str:
     """Normalize well-known cloud share URLs to direct-download endpoints."""
     parsed = urlparse(url)
@@ -61,10 +129,15 @@ def rewrite_share_url(url: str) -> str:
         qs["dl"] = ["1"]
         return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
 
-    if "pixeldrain.com" in host:
+    if is_pixeldrain_host(host):
         m = re.match(r"^/u/([A-Za-z0-9_-]+)", parsed.path)
         if m:
-            return f"https://pixeldrain.com/api/file/{m.group(1)}?download"
+            return f"{parsed.scheme}://{parsed.hostname}/api/file/{m.group(1)}?download"
+
+    if host == "tmpfiles.org" and not parsed.path.startswith("/dl/"):
+        m = re.match(r"^/(\d+/[^/?#]+)", parsed.path)
+        if m:
+            return f"https://tmpfiles.org/dl/{m.group(1)}"
 
     if "drive.google.com" in host:
         m = re.match(r"^/file/d/([A-Za-z0-9_-]+)", parsed.path)

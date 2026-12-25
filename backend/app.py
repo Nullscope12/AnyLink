@@ -27,7 +27,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from downloader import DownloadManager
 from models import BatchCreateRequest, CreateDownloadRequest, ProbeRequest, SiteScanRequest
-from resolver import CaptchaBlockedError
+from resolver import CaptchaBlockedError, classify_stream_bytes, with_origin_if_needed
 from scanner import scan_website_videos
 from utils import get_resource_root
 
@@ -313,13 +313,7 @@ async def _proxy_media_response(
     request: Request,
     stream_id: str,
 ):
-    upstream_hdrs = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-        **headers,
-    }
+    upstream_hdrs = with_origin_if_needed(headers)
     range_hdr = request.headers.get("range")
     if range_hdr:
         upstream_hdrs["Range"] = range_hdr
@@ -335,9 +329,11 @@ async def _proxy_media_response(
 
         ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         final_u = str(resp.url)
-        is_m3u8 = ".m3u8" in final_u.lower() or "mpegurl" in ct
-        if is_m3u8:
-            text = await resp.text(errors="replace")
+        first_chunk = await resp.content.read(1024)
+        detected_kind = classify_stream_bytes(final_u, ct, first_chunk)
+        if detected_kind == "hls":
+            rest = await resp.content.read()
+            text = (first_chunk + rest).decode("utf-8", errors="replace")
             await resp.release()
             await session.close()
             rewritten = _rewrite_m3u8_manifest(text, final_u, stream_id)
@@ -358,6 +354,8 @@ async def _proxy_media_response(
 
         async def _iter_chunks():
             try:
+                if first_chunk:
+                    yield first_chunk
                 async for chunk in resp.content.iter_chunked(65536):
                     if chunk:
                         yield chunk

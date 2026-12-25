@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html as html_lib
 import json
 import random
@@ -991,8 +992,29 @@ async def resolve_diskwala(
     return None
 
 
+_GOFILE_WT_SALTS = ("12af056dacea0b", "gf2026x", "4fd6sg8e")
+_GOFILE_TOKEN_CACHE: dict[str, Any] = {"token": "", "ts": 0.0}
+
+
+def natural_sort_key(text: str) -> str:
+    return re.sub(r"\d+", lambda m: m.group(0).zfill(10), (text or "").lower())
+
+
+def compute_gofile_website_token(
+    user_agent: str,
+    account_token: str,
+    epoch_seconds: Optional[int] = None,
+    salt: str = _GOFILE_WT_SALTS[0],
+    language: str = "en-US",
+) -> str:
+    ts = int(epoch_seconds if epoch_seconds is not None else time.time())
+    time_slot = ts // 14400
+    raw = f"{user_agent}::{language}::{account_token}::{time_slot}::{salt}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 async def resolve_gofile(url: str) -> Optional[dict[str, Any]]:
-    """Resolve gofile.io/d/<id> links directly using Gofile's public REST API."""
+    """Resolve gofile.io/d/<id> shares recursively using SHA-256 X-Website-Token."""
     parsed = urlparse(url)
     if "gofile.io" not in (parsed.hostname or "").lower():
         return None
@@ -1001,57 +1023,175 @@ async def resolve_gofile(url: str) -> Optional[dict[str, Any]]:
         return None
     content_id = m.group(1)
 
-    headers = {
+    base_headers = {
         "User-Agent": USER_AGENT,
         "Origin": "https://gofile.io",
         "Referer": "https://gofile.io/",
     }
-    timeout = aiohttp.ClientTimeout(total=18, connect=8)
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-        async with session.post("https://api.gofile.io/accounts") as acc_resp:
-            if acc_resp.status >= 400:
-                return None
-            acc_data = await acc_resp.json(content_type=None)
-        if acc_data.get("status") != "ok":
-            return None
-        token = acc_data["data"]["token"]
+    timeout = aiohttp.ClientTimeout(total=22, connect=10)
+    async with aiohttp.ClientSession(timeout=timeout, headers=base_headers) as session:
+        async def _get_token(force: bool = False) -> str:
+            now = time.time()
+            if not force and _GOFILE_TOKEN_CACHE["token"] and (now - _GOFILE_TOKEN_CACHE["ts"]) < 3600:
+                return _GOFILE_TOKEN_CACHE["token"]
+            async with session.post("https://api.gofile.io/accounts") as acc_resp:
+                if acc_resp.status == 429 and _GOFILE_TOKEN_CACHE["token"]:
+                    return _GOFILE_TOKEN_CACHE["token"]
+                if acc_resp.status >= 400:
+                    raise ValueError(f"Gofile API unavailable (HTTP {acc_resp.status}).")
+                acc_data = await acc_resp.json(content_type=None)
+            if acc_data.get("status") != "ok":
+                raise ValueError("Could not initialize Gofile session.")
+            tok = acc_data["data"]["token"]
+            _GOFILE_TOKEN_CACHE["token"] = tok
+            _GOFILE_TOKEN_CACHE["ts"] = now
+            return tok
 
-        auth_headers = {
-            "Authorization": f"Bearer {token}",
-            "Cookie": f"accountToken={token}",
-        }
-        async with session.get(
-            f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg8e&cache=true",
-            headers=auth_headers,
-        ) as c_resp:
-            if c_resp.status >= 400:
-                return None
-            c_data = await c_resp.json(content_type=None)
-        if c_data.get("status") != "ok":
-            return None
-
-        children = (c_data.get("data") or {}).get("children") or (c_data.get("data") or {}).get("contents") or {}
+        token = await _get_token(False)
+        active_salt = _GOFILE_WT_SALTS[0]
+        token_refreshed = False
+        root_error = ""
+        root_name = "Gofile"
         files: list[dict[str, Any]] = []
-        for item in children.values() if isinstance(children, dict) else children:
-            if item.get("type") == "file" and item.get("link"):
-                fname = sanitize_filename(item.get("name") or "gofile_download")
-                files.append(
-                    {
-                        "id": str(item.get("id") or fname),
-                        "title": Path(fname).stem or fname,
-                        "filename": fname,
-                        "url": item["link"],
-                        "filesize": item.get("size"),
-                        "thumbnail": item.get("thumbnail"),
-                        "request_headers": {
-                            "Cookie": f"accountToken={token}",
-                            "Referer": "https://gofile.io/",
-                        },
+        visited: set[str] = set()
+
+        async def _fetch_page(folder_id: str, page: int) -> Optional[dict[str, Any]]:
+            nonlocal token, active_salt, token_refreshed, root_error
+            salts = list(dict.fromkeys([active_salt, *_GOFILE_WT_SALTS]))
+            for salt in salts:
+                rate_retried = False
+                while True:
+                    wt = compute_gofile_website_token(USER_AGENT, token, salt=salt)
+                    api_url = (
+                        f"https://api.gofile.io/contents/{folder_id}"
+                        f"?page={page}&pageSize=1000&sortField=name&sortDirection=1"
+                    )
+                    hdrs = {
+                        "Authorization": f"Bearer {token}",
+                        "X-Website-Token": wt,
+                        "X-BL": "en-US",
+                        "Referer": "https://gofile.io/",
+                        "Origin": "https://gofile.io",
                     }
-                )
-        if not files:
+                    try:
+                        async with session.get(api_url, headers=hdrs) as resp:
+                            if resp.status == 429 and not rate_retried:
+                                rate_retried = True
+                                await asyncio.sleep(0.75)
+                                continue
+                            if resp.status == 429:
+                                root_error = "error-rateLimit"
+                                return None
+                            data = await resp.json(content_type=None)
+                            if resp.status == 401 and not token_refreshed and data.get("status") == "error-notAuthorized":
+                                token_refreshed = True
+                                token = await _get_token(True)
+                                continue
+                    except Exception:
+                        break
+                    status = str(data.get("status") or "")
+                    if status == "ok":
+                        active_salt = salt
+                        return data.get("data") or {}
+                    if status in ("error-notFound", "error-passwordRequired"):
+                        root_error = status
+                        return None
+                    if status == "error-rateLimit" and not rate_retried:
+                        rate_retried = True
+                        await asyncio.sleep(0.75)
+                        continue
+                    if status:
+                        root_error = status
+                    break
             return None
-        return {"host": "Gofile", "page_url": url, "files": files}
+
+        async def _walk(folder_id: str, rel_path: str, depth: int) -> None:
+            nonlocal root_name, root_error
+            if depth > 6 or len(files) >= 500 or folder_id in visited:
+                return
+            visited.add(folder_id)
+            req_hdrs = {"Cookie": f"accountToken={token}", "Referer": "https://gofile.io/", "User-Agent": USER_AGENT}
+            page = 1
+            seen_children = 0
+            while page <= 10 and len(files) < 500:
+                data_obj = await _fetch_page(folder_id, page)
+                if not data_obj:
+                    break
+                if depth == 0 and page == 1:
+                    if data_obj.get("name"):
+                        root_name = str(data_obj["name"])
+                    if data_obj.get("passwordStatus") == "passwordRequired":
+                        root_error = "error-passwordRequired"
+                        return
+                    if data_obj.get("type") == "file" and data_obj.get("link"):
+                        fname = sanitize_filename(data_obj.get("name") or "gofile_file")
+                        files.append(
+                            {
+                                "id": str(data_obj.get("id") or fname),
+                                "title": Path(fname).stem or fname,
+                                "filename": fname,
+                                "url": data_obj["link"],
+                                "filesize": data_obj.get("size"),
+                                "thumbnail": data_obj.get("thumbnail"),
+                                "request_headers": req_hdrs,
+                                "is_direct": True,
+                                "folder_path": rel_path,
+                            }
+                        )
+                        return
+                children = data_obj.get("children") or data_obj.get("contents") or {}
+                if not children:
+                    break
+                items_iter = children.values() if isinstance(children, dict) else children
+                sub_folders: list[tuple[str, str]] = []
+                for item in items_iter:
+                    if len(files) >= 500 or not isinstance(item, dict):
+                        continue
+                    seen_children += 1
+                    itype = item.get("type")
+                    cname = sanitize_filename(item.get("name") or "file")
+                    if itype == "folder" and item.get("id"):
+                        next_rel = f"{rel_path}/{cname}" if rel_path else cname
+                        sub_folders.append((str(item["id"]), next_rel))
+                    elif itype == "file" and item.get("link"):
+                        files.append(
+                            {
+                                "id": str(item.get("id") or cname),
+                                "title": Path(cname).stem or cname,
+                                "filename": cname,
+                                "url": item["link"],
+                                "filesize": item.get("size"),
+                                "thumbnail": item.get("thumbnail"),
+                                "request_headers": req_hdrs,
+                                "is_direct": True,
+                                "folder_path": rel_path,
+                            }
+                        )
+                for sub_id, next_rel in sorted(sub_folders, key=lambda x: natural_sort_key(x[1])):
+                    await _walk(sub_id, next_rel, depth + 1)
+                reported = int(data_obj.get("childrenCount") or seen_children)
+                has_next = str(data_obj.get("hasNextPage") or "").lower() == "true"
+                if not has_next and seen_children >= reported:
+                    break
+                page += 1
+
+        await _walk(content_id, "", 0)
+        if not files:
+            if root_error == "error-passwordRequired":
+                raise ValueError("This Gofile share is password-protected.")
+            if root_error == "error-notFound":
+                raise ValueError("Gofile folder or file was deleted or does not exist.")
+            if root_error == "error-rateLimit":
+                raise ValueError("Gofile rate limit reached — please wait a few seconds and retry.")
+            return None
+        files.sort(key=lambda f: (natural_sort_key(f.get("folder_path", "")), natural_sort_key(f["filename"])))
+        folder_cnt = len({f.get("folder_path", "") for f in files if f.get("folder_path")})
+        col_title = (
+            f"{root_name} ({folder_cnt} folders · {len(files)} files)"
+            if folder_cnt
+            else f"{root_name} ({len(files)} files)"
+        )
+        return {"host": "Gofile", "page_url": url, "files": files, "collection_title": col_title}
 
 
 def extract_buzzheavier_candidates(body: str, page_url: str) -> list[str]:
@@ -1891,15 +2031,156 @@ async def resolve_pinterest(url: str) -> Optional[dict[str, Any]]:
     return None
 
 
+_X_HOSTS = (
+    "x.com",
+    "twitter.com",
+    "mobile.twitter.com",
+    "fxtwitter.com",
+    "vxtwitter.com",
+    "fixupx.com",
+    "twittpr.com",
+    "t.co",
+)
+
+
+def is_x_twitter_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith(f".{d}") for d in _X_HOSTS)
+
+
+def parse_fxtwitter_json(raw_json: str, source_url: str) -> Optional[dict[str, Any]]:
+    try:
+        root = json.loads(raw_json)
+    except Exception:
+        return None
+    tweet = root.get("tweet") if isinstance(root, dict) else None
+    if not isinstance(tweet, dict):
+        return None
+    author = ((tweet.get("author") or {}).get("screen_name")) or ""
+    raw_text = re.sub(r"https?://t\.co/\S+", "", str(tweet.get("text") or "")).strip()
+    title_stem = sanitize_filename(
+        raw_text[:60] or (f"x_{author}_{tweet.get('id') or ''}" if author else "x_video"),
+        "x_video",
+    )
+    media = tweet.get("media")
+    if not isinstance(media, dict):
+        return None
+    all_items = [x for x in (media.get("all") or []) if isinstance(x, dict)]
+    videos = [x for x in (media.get("videos") or []) if isinstance(x, dict)]
+    photos = [x for x in (media.get("photos") or []) if isinstance(x, dict)]
+    hdrs = {"User-Agent": USER_AGENT, "Referer": "https://x.com/"}
+
+    def _pick_video(v_obj: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+        mp4s: list[tuple[int, str]] = []
+        m3u8: Optional[str] = None
+        for vo in (v_obj.get("variants") or v_obj.get("formats") or []):
+            if not isinstance(vo, dict):
+                continue
+            u = str(vo.get("url") or "")
+            if not u.startswith("http"):
+                continue
+            ct = str(vo.get("content_type") or "").lower()
+            container = str(vo.get("container") or "").lower()
+            if "m3u8" in container or "mpegurl" in ct or ".m3u8" in u.lower():
+                if not m3u8:
+                    m3u8 = u
+                continue
+            if container == "mp4" or "mp4" in ct or ".mp4" in u.lower():
+                mp4s.append((int(vo.get("bitrate") or 0), u))
+        mp4s.sort(key=lambda x: x[0], reverse=True)
+        best_mp4 = mp4s[0][1] if mp4s else (str(v_obj["url"]) if str(v_obj.get("url") or "").startswith("http") else None)
+        return best_mp4, m3u8
+
+    candidates = all_items or (videos + photos)
+    files: list[dict[str, Any]] = []
+    for idx, item in enumerate(candidates):
+        itype = str(item.get("type") or "").lower()
+        is_vid = itype in ("video", "gif") or bool(item.get("variants") or item.get("formats"))
+        if is_vid:
+            best_mp4, m3u8 = _pick_video(item)
+            u = best_mp4 or m3u8
+            if not u:
+                continue
+            suffix = f"_{idx + 1}" if len(candidates) > 1 else ""
+            files.append(
+                {
+                    "id": str(item.get("id") or f"vid_{idx}"),
+                    "title": title_stem if not suffix else f"{title_stem}{suffix}",
+                    "filename": sanitize_filename(f"{title_stem}{suffix}.mp4"),
+                    "url": u,
+                    "duration": item.get("duration"),
+                    "thumbnail": item.get("thumbnail_url"),
+                    "stream_kind": "direct" if best_mp4 else "media",
+                    "supports_resume": bool(best_mp4),
+                    "is_direct": bool(best_mp4),
+                    "request_headers": hdrs,
+                }
+            )
+        else:
+            img_u = str(item.get("url") or "")
+            if not img_u.startswith("http"):
+                continue
+            ext = urlparse(img_u).path.rsplit(".", 1)[-1] if "." in urlparse(img_u).path else "jpg"
+            suffix = f"_{idx + 1}" if len(candidates) > 1 else ""
+            files.append(
+                {
+                    "id": str(item.get("id") or f"img_{idx}"),
+                    "title": title_stem if not suffix else f"{title_stem}{suffix}",
+                    "filename": sanitize_filename(f"{title_stem}{suffix}.{ext}"),
+                    "url": img_u,
+                    "thumbnail": img_u,
+                    "stream_kind": "direct",
+                    "supports_resume": True,
+                    "is_direct": True,
+                    "request_headers": hdrs,
+                }
+            )
+    if not files:
+        return None
+    return {"host": "x", "page_url": source_url, "files": files}
+
+
+async def resolve_x_twitter(url: str) -> Optional[dict[str, Any]]:
+    working = url
+    timeout = aiohttp.ClientTimeout(total=12, connect=6)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": USER_AGENT}) as session:
+        if "t.co" in (urlparse(working).hostname or "").lower():
+            try:
+                async with session.get(working, allow_redirects=True) as r0:
+                    working = str(r0.url)
+            except Exception:
+                pass
+        sm = re.search(r"/(?:status|statuses)/(\d+)", working)
+        if not sm:
+            return None
+        sid = sm.group(1)
+        for api_u in (
+            f"https://api.fxtwitter.com/i/status/{sid}",
+            f"https://api.vxtwitter.com/i/status/{sid}",
+        ):
+            try:
+                async with session.get(api_u, headers={"Accept": "application/json"}) as resp:
+                    if resp.status < 400:
+                        txt = await resp.text(errors="ignore")
+                        parsed = parse_fxtwitter_json(txt, url)
+                        if parsed:
+                            return parsed
+            except Exception:
+                continue
+    return None
+
+
 async def resolve_known_file_host(
     url: str,
     terabox_ndus: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Dispatch to specialized native file-host resolvers when URL matches."""
+    """Dispatch to specialized native file-host & social resolvers when URL matches."""
     if is_terabox_url(url):
         return await resolve_terabox(url, ndus_cookie=terabox_ndus)
     if is_diskwala_url(url):
         return await resolve_diskwala(url)
+    if is_x_twitter_url(url):
+        return await resolve_x_twitter(url)
     host = (urlparse(url).hostname or "").lower()
     if "pinterest." in host or "pin.it" in host or "pinimg.com" in host:
         return await resolve_pinterest(url)
@@ -2126,15 +2407,21 @@ async def resolve_social_and_cloud_fallback(url: str) -> Optional[dict[str, Any]
             }
 
     async with _SmartHttpSession(prefer_curl=True, timeout_s=18) as session:
-        # 1. Vimeo player config (works when vimeo.com rejects logged-out web requests)
+        # 1. Vimeo player config (supports unlisted vimeo.com/<id>/<hash> links!)
         if "vimeo.com" in host:
-            vm = re.search(r"/(?:video/)?(\d{5,})", parsed.path)
+            vm = re.search(r"/(?:video/)?(\d{5,})(?:/([A-Za-z0-9]{6,}))?", parsed.path)
             if vm:
                 vid = vm.group(1)
+                h_param = vm.group(2) or parse_qs(parsed.query).get("h", [None])[0]
+                cfg_url = (
+                    f"https://player.vimeo.com/video/{vid}/config?h={h_param}"
+                    if h_param
+                    else f"https://player.vimeo.com/video/{vid}/config"
+                )
                 try:
                     cr = await session.request(
                         "GET",
-                        f"https://player.vimeo.com/video/{vid}/config",
+                        cfg_url,
                         headers={"Referer": "https://vimeo.com/"},
                     )
                     if cr.status < 400:
@@ -2256,6 +2543,50 @@ async def resolve_social_and_cloud_fallback(url: str) -> Optional[dict[str, Any]
                     "request_headers": first.get("request_headers") or {"Referer": pin_res.get("page_url") or url},
                 }
 
+        # 4.5. Facebook public Watch / Reel / Video fallback
+        if any(h in host for h in ("facebook.com", "fb.watch", "fb.com", "fb.gg")):
+            try:
+                fr = await session.request(
+                    "GET",
+                    url,
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                    allow_redirects=True,
+                )
+                if fr.status < 400:
+                    raw = (
+                        fr.text()
+                        .replace(r"\/", "/")
+                        .replace(r"\u0025", "%")
+                        .replace(r"\u0026", "&")
+                        .replace("&amp;", "&")
+                    )
+                    title = extract_clean_page_title(raw) or "facebook_video"
+                    for pat in (
+                        r'"browser_native_hd_url"\s*:\s*"(https?://[^"]+)"',
+                        r'"playable_url_quality_hd"\s*:\s*"(https?://[^"]+)"',
+                        r'"browser_native_sd_url"\s*:\s*"(https?://[^"]+)"',
+                        r'"playable_url"\s*:\s*"(https?://[^"]+)"',
+                        r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+                    ):
+                        fm = re.search(pat, raw, re.I)
+                        if fm:
+                            v_u = html_lib.unescape(fm.group(1))
+                            if "fbcdn.net" in v_u.lower() or ".mp4" in v_u.lower():
+                                return {
+                                    "stream_kind": "direct",
+                                    "final_url": v_u,
+                                    "title": title,
+                                    "filename": sanitize_filename(f"{title}.mp4"),
+                                    "content_type": "video/mp4",
+                                    "supports_resume": True,
+                                    "request_headers": {"Referer": fr.url},
+                                }
+            except Exception:
+                pass
+
         # 5. Chinese media (Bilibili / b23.tv, Douyin / v.douyin.com, Kuaishou / v.kuaishou.com)
         if any(h in host for h in ("douyin.com", "iesdouyin.com", "kuaishou.com", "bilibili.com", "b23.tv")):
             try:
@@ -2268,7 +2599,13 @@ async def resolve_social_and_cloud_fallback(url: str) -> Optional[dict[str, Any]
                     allow_redirects=True,
                 )
                 if cr.status < 400:
-                    txt = unquote(cr.text()).replace(r"\/", "/").replace(r"\u0026", "&")
+                    txt = (
+                        cr.text()
+                        .replace(r"\/", "/")
+                        .replace(r"\u002F", "/")
+                        .replace(r"\u002f", "/")
+                        .replace(r"\u0026", "&")
+                    )
                     title = extract_clean_page_title(txt) or "media_video"
                     for pat in (
                         r'"playAddr"\s*:\s*\[\s*\{\s*"src"\s*:\s*"(https?://[^"]+)"',

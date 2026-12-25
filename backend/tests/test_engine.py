@@ -964,5 +964,94 @@ async def run_async_tests() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def run_cloud_and_parity_tests() -> None:
+    import base64
+    import codecs
+    import hashlib
+    import json
+    import cloud_hosts
+    import hosts
+    import resolver
+
+    # 1. GreenMotors / GadgetsWeb decode chain
+    target = "https://hubcloud.mov/drive/lqullftrgurg5uz"
+    b64_u = base64.b64encode(target.encode()).decode()
+    s4 = base64.b64encode(json.dumps({"o": b64_u}).encode()).decode()
+    rot = codecs.encode(s4, "rot_13")
+    s2 = base64.b64encode(rot.encode()).decode()
+    s1 = base64.b64encode(s2.encode()).decode()
+    assert cloud_hosts.decode_greenmotors_url(f"<script>s('o','{s1}',180*1000);</script>") == target
+
+    # 2. HubCloud server parsing filters ads & prioritizes FSL / r2.dev
+    hc_html = """
+    <a href="https://t.me/spam">Download Telegram</a>
+    <a href="https://winexch.com/promo">Download Fast Server</a>
+    <a href="https://hubcloud.mov/drive/zd/abc">Download [TBOX Server]</a>
+    <a href="https://pub-999.r2.dev/hub/movie.mkv">Download [FSLv2 Server]</a>
+    <a href="https://pixeldrain.dev/u/xyz999">Download [PixelServer]</a>
+    """
+    srvs = cloud_hosts.parse_hubcloud_server_links(hc_html, "https://gamerxyt.com/hubcloud.php?id=1")
+    assert len(srvs) == 3
+    assert srvs[0]["label"] == "FSLv2 Server" and srvs[0]["is_direct"] is True
+    assert srvs[1]["label"] == "PixelServer" and srvs[1]["is_direct"] is False
+    assert srvs[2]["label"] == "TBOX Server" and srvs[2]["is_direct"] is False
+
+    # 3. 4KHDHub quality cards grouping
+    hub_html = """
+    <div class="file-title">Revenge.2017.2160p.WEB-DL.DV.HDR.HEVC.mkv</div>
+    <div><a href="https://greenmotors.club/?id=aaa">Download HubCloud</a><a href="https://greenmotors.club/?id=bbb">Download HubDrive</a></div>
+    <div class="file-title">Revenge.2017.1080p.BluRay.H.264.mkv</div>
+    <div><a href="https://hubcloud.mov/drive/xyz123">Download HubCloud</a><a href="https://t.me/noise">Join</a></div>
+    """
+    cards = cloud_hosts.parse_4khdhub_cards(hub_html, "https://4khdhub.lol/revenge-movie-8866/")
+    assert len(cards) == 2
+    assert cards[0]["quality_folder"].startswith("2160P DV HDR") and len(cards[0]["links"]) == 2
+    assert cards[1]["quality_folder"].startswith("1080P H.264") and len(cards[1]["links"]) == 1
+
+    # 4. VidBox single-quoted & double-quoted entity data-sources + Flux/Crate inner servers
+    vb_single = """<div data-sources='[{"name":"Flux","url":"/boxed/wzr9x/1"},{"name":"Crate","url":"/boxed/vb/1"}]'></div>"""
+    vb_srcs = cloud_hosts.extract_vidbox_sources(vb_single, "https://vidbox.cx/film/the-nun-2018")
+    assert len(vb_srcs) == 2 and vb_srcs[0]["url"] == "https://vidbox.cx/boxed/wzr9x/1"
+    vb_double = """<div data-sources="[{&quot;name&quot;:&quot;Flux&quot;,&quot;url&quot;:&quot;/boxed/abc/1&quot;}]"></div>"""
+    assert len(cloud_hosts.extract_vidbox_sources(vb_double, "https://vidbox.cx/film/test")) == 1
+    assert cloud_hosts.extract_vidbox_inner_servers(r'<script>var C={"u":"https:\/\/embedo.cc\/movie\/123"};</script>', "Flux")[0]["url"] == "https://embedo.cc/movie/123"
+    crate = cloud_hosts.extract_vidbox_inner_servers(r'<b>Alpha</b><b>Beta</b><script>var C={"u":["https:\/\/vidcore.io\/e\/1","https:\/\/www.vidup.to\/e\/2"]};</script>', "Crate")
+    assert len(crate) == 2 and crate[0]["url"] == "https://vidcore.io/e/1" and crate[1]["url"] == "https://www.vidup.to/e/2"
+
+    # 5. X/Twitter FxTwitter parser (single + multi-media)
+    fx_single = json.dumps({
+        "tweet": {
+            "id": "1890",
+            "text": "Cool clip https://t.co/abc",
+            "author": {"screen_name": "tester"},
+            "media": {"videos": [{"id": "v1", "type": "video", "variants": [
+                {"content_type": "video/mp4", "bitrate": 800000, "url": "https://video.twimg.com/low.mp4"},
+                {"content_type": "video/mp4", "bitrate": 2200000, "url": "https://video.twimg.com/hd.mp4"},
+            ]}]},
+        }
+    })
+    parsed_x = hosts.parse_fxtwitter_json(fx_single, "https://x.com/tester/status/1890")
+    assert parsed_x and parsed_x["files"][0]["url"] == "https://video.twimg.com/hd.mp4"
+
+    # 6. Gofile SHA-256 website token + rewrite_share_url pixeldrain.dev / tmpfiles.org
+    expected_wt = hashlib.sha256(b"TestUA::en-US::tok123::100::12af056dacea0b").hexdigest()
+    assert hosts.compute_gofile_website_token("TestUA", "tok123", epoch_seconds=14400 * 100, salt="12af056dacea0b") == expected_wt
+    assert resolver.rewrite_share_url("https://pixeldrain.dev/u/s2yKTpXS") == "https://pixeldrain.dev/api/file/s2yKTpXS?download"
+    assert resolver.rewrite_share_url("https://tmpfiles.org/12345/demo.mp4") == "https://tmpfiles.org/dl/12345/demo.mp4"
+
+    # 7. Stream classification, Origin header derivation & optimal turbo threads
+    assert resolver.classify_stream_bytes("https://cdn.x/token", "application/octet-stream", b"#EXTM3U\n#EXT-X-VERSION:3") == "hls"
+    assert resolver.classify_stream_bytes("https://cdn.x/fake.mp4", "video/mp4", b"<!DOCTYPE html><html>err</html>") == "html"
+    assert resolver.classify_stream_bytes("https://cdn.x/v", "application/octet-stream", b"\x00\x00\x00\x18ftypisom") == "media"
+    hdrs = resolver.with_origin_if_needed({"Referer": "https://vidcore.io/e/1"})
+    assert hdrs["Origin"] == "https://vidcore.io"
+    assert downloader.optimal_turbo_threads("https://pixeldrain.dev/api/file/x?download", 4_000_000_000, 16) == 4
+    assert downloader.optimal_turbo_threads("https://gofile.io/d/abc/file.mkv", 500_000_000, 16) == 6
+    assert downloader.optimal_turbo_threads("https://pub-1.r2.dev/movie.mkv", 500_000_000, 16) == 16
+    assert downloader.step_down_turbo_threads(16) == 8
+    print("PASS: CloudHostResolver + X/Gofile/Pixeldrain/Stream Magic + Optimal Turbo Threads")
+
+
 if __name__ == "__main__":
+    run_cloud_and_parity_tests()
     asyncio.run(run_async_tests())

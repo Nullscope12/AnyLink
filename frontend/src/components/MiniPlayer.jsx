@@ -241,11 +241,22 @@ export default function MiniPlayer({
       hlsRef.current = hls
       hls.loadSource(streamUrl)
       hls.attachMedia(el)
+      let netRetries = 0
+      let mediaRetries = 0
       hls.on(Hls.Events.MANIFEST_PARSED, startPlayback)
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (data?.fatal) {
-          setStreamErr('Stream interrupted or unsupported HLS format — try Download instead.')
+        if (!data?.fatal) return
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 2) {
+          netRetries += 1
+          hls.startLoad()
+          return
         }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+          mediaRetries += 1
+          hls.recoverMediaError()
+          return
+        }
+        setStreamErr('Stream interrupted or unsupported HLS format — try Download instead.')
       })
     } else {
       el.src = streamUrl

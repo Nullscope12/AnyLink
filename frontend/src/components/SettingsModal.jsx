@@ -35,7 +35,7 @@ export default function SettingsModal({
   const [maxConcurrent, setMaxConcurrent] = useState(
     settings.max_concurrent || 5
   )
-  const [turboThreads, setTurboThreads] = useState(settings.turbo_threads || 8)
+  const [turboThreads, setTurboThreads] = useState(settings.turbo_threads || 16)
   const [speedLimit, setSpeedLimit] = useState(settings.speed_limit_kbps || 0)
   const [autoSort, setAutoSort] = useState(Boolean(settings.auto_sort_folders))
   const [siteScanner, setSiteScanner] = useState(
@@ -52,7 +52,7 @@ export default function SettingsModal({
       setSaveDir(settings.save_dir || '')
       setBitrate(settings.default_mp3_bitrate || '320')
       setMaxConcurrent(settings.max_concurrent || 5)
-      setTurboThreads(settings.turbo_threads || 8)
+      setTurboThreads(settings.turbo_threads || 16)
       setSpeedLimit(settings.speed_limit_kbps || 0)
       setAutoSort(Boolean(settings.auto_sort_folders))
       setSiteScanner(Boolean(settings.site_scanner_enabled))

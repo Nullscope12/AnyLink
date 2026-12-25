@@ -110,6 +110,7 @@ def main() -> None:
 
     hidden_imports = [
         "app",
+        "cloud_hosts",
         "downloader",
         "hosts",
         "logic",

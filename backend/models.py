@@ -37,6 +37,10 @@ class PlaylistEntry(BaseModel):
     duration: Optional[float] = None
     thumbnail: Optional[str] = None
     uploader: Optional[str] = None
+    filesize: Optional[int] = None
+    is_direct: bool = False
+    folder_path: str = ""
+    request_headers: dict[str, str] = Field(default_factory=dict)
     stream_meta: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -152,7 +156,7 @@ class AppSettings(BaseModel):
     default_mp3_bitrate: str = "320"
     max_concurrent: int = 5
     speed_limit_kbps: int = 0
-    turbo_threads: int = 8
+    turbo_threads: int = 16
     auto_sort_folders: bool = True
     site_scanner_enabled: bool = False
     custom_theme: Optional[dict[str, Any]] = None

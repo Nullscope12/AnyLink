@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import aiohttp
 import yt_dlp
 
+from cloud_hosts import is_embed_player_host, resolve_cloud_host
 from hosts import (
     build_terabox_streaming_url,
     resolve_known_file_host,
@@ -40,7 +41,13 @@ from models import (
     PlaylistEntry,
     ProbeResult,
 )
-from resolver import CaptchaBlockedError, resolve_html_download, rewrite_share_url
+from resolver import (
+    CaptchaBlockedError,
+    classify_stream_bytes,
+    resolve_html_download,
+    rewrite_share_url,
+    with_origin_if_needed,
+)
 from utils import (
     build_module_command,
     extract_filename_from_headers,
@@ -109,6 +116,48 @@ def _is_generic_name(name: Optional[str]) -> bool:
         "video", "download", "embed", "embed video", "stream", "media",
         "file", "untitled", "untitled media", "index", "watch", "play",
     }
+
+
+def optimal_turbo_threads(url: str, total_size: Optional[int], user_max: int) -> int:
+    max_allowed = max(1, min(16, int(user_max or 16)))
+    sz = int(total_size or 0)
+    if 1 <= sz < 512 * 1024:
+        return 1
+    if sz <= 0:
+        size_cap = min(max_allowed, 8)
+    elif sz < 2 * 1024 * 1024:
+        size_cap = 2
+    elif sz < 12 * 1024 * 1024:
+        size_cap = 6
+    elif sz < 40 * 1024 * 1024:
+        size_cap = 10
+    else:
+        size_cap = max_allowed
+    low = (url or "").lower()
+    if "pixeldrain." in low:
+        host_cap = 4
+    elif any(h in low for h in ("gofile.io", "mediafire.com", "1fichier.com", "krakenfiles.com", "mega.nz", "mega.co.nz")):
+        host_cap = 6
+    elif any(h in low for h in ("buzzheavier.com", "bzzhr.co", "fuckingfast.co", "terabox", "1024tera")):
+        host_cap = 8
+    else:
+        host_cap = max_allowed
+    return max(1, min(max_allowed, size_cap, host_cap))
+
+
+def step_down_turbo_threads(current: int) -> int:
+    if current > 8:
+        return 8
+    if current > 4:
+        return 4
+    if current > 2:
+        return 2
+    return 1
+
+
+_MIRROR_PICKER_HOSTS = frozenset(
+    {"hubcloud", "hubdrive", "4khdhub", "gdflix", "filepress", "vcloud", "fastdl", "vidbox"}
+)
 
 
 def _is_transient_network_error(exc: BaseException) -> bool:
@@ -384,8 +433,9 @@ class DownloadManager:
         url = rewrite_share_url(orig_url)
         dup_id = self.find_duplicate(orig_url) or self.find_duplicate(url)
 
-        # 0. Try specialized native file-host resolvers (TeraBox, Gofile, Buzzheavier, Krakenfiles, etc.)
-        host_res = await resolve_known_file_host(
+        # 0. Dedicated cloud-host & multi-server resolver (HubCloud, HubDrive, 4KHDHub, GreenMotors, Pixeldrain 451 check, VidBox, GDFlix, FilePress)
+        cloud_res = await resolve_cloud_host(url)
+        host_res = cloud_res or await resolve_known_file_host(
             url, terabox_ndus=self.session_terabox_ndus or None
         )
         if host_res and host_res.get("files"):
@@ -394,28 +444,35 @@ class DownloadManager:
             ext = Path(first["filename"]).suffix.lower()
             can_mp3 = ext in MEDIA_EXTENSIONS
             if len(files) > 1:
+                col_title = host_res.get("collection_title") or f"{host_res['host']} ({len(files)} files)"
+                is_stream_list = host_res["host"].lower() == "vidbox" or first.get("stream_kind") == "media"
                 return ProbeResult(
                     url=first["url"],
                     source_url=orig_url,
                     request_headers=first.get("request_headers") or {},
-                    kind="direct",
-                    title=f"{host_res['host']} ({len(files)} files)",
+                    kind="media" if is_stream_list else "direct",
+                    title=col_title,
                     filename=first["filename"],
                     extractor=host_res["host"],
                     thumbnail=first.get("thumbnail"),
                     filesize=first.get("filesize"),
-                    supports_resume=True,
+                    supports_resume=not is_stream_list and bool(first.get("is_direct", True)),
                     formats=[],
-                    can_extract_mp3=can_mp3,
+                    can_extract_mp3=can_mp3 or is_stream_list,
                     is_playlist=True,
                     playlist_count=len(files),
-                    playlist_title=f"{host_res['host']} Share",
+                    playlist_title=col_title,
                     playlist_entries=[
                         PlaylistEntry(
                             id=f["id"],
                             title=f["filename"],
                             url=f["url"],
+                            duration=f.get("duration"),
                             thumbnail=f.get("thumbnail"),
+                            filesize=f.get("filesize"),
+                            is_direct=bool(f.get("is_direct", not is_stream_list)),
+                            folder_path=str(f.get("folder_path") or ""),
+                            request_headers=f.get("request_headers") or {},
                             stream_meta=f.get("stream_meta") or {},
                         )
                         for f in files
@@ -461,6 +518,38 @@ class DownloadManager:
                 max_threads=1 if first.get("single_connection") else first.get("max_threads"),
                 stream_meta=first.get("stream_meta") or {},
             )
+
+        # 0a. Known embed streaming players (VidBox Flux/Crate servers) -> skip slow yt-dlp
+        if is_embed_player_host(url):
+            emb_res = await resolve_html_download(url)
+            if not emb_res:
+                emb_res = await resolve_complex_video_url(url)
+            if emb_res:
+                fname = emb_res["filename"]
+                return ProbeResult(
+                    url=emb_res["final_url"],
+                    source_url=orig_url,
+                    request_headers=with_origin_if_needed(emb_res.get("request_headers")),
+                    kind="media" if emb_res.get("stream_kind") == "media" else "direct",
+                    title=emb_res.get("title") or Path(fname).stem or "Stream Video",
+                    filename=fname,
+                    extractor=urlparse(url).hostname or "embed",
+                    filesize=emb_res.get("filesize"),
+                    supports_resume=emb_res.get("supports_resume", True),
+                    content_type=emb_res.get("content_type"),
+                    formats=[
+                        FormatOption(
+                            format_id="bestvideo+bestaudio/best",
+                            label="Best Available (Stream)",
+                            ext="mp4",
+                            resolution="Auto",
+                        )
+                    ]
+                    if emb_res.get("stream_kind") == "media"
+                    else [],
+                    can_extract_mp3=True,
+                )
+            raise ValueError("This streaming server didn't return a playable stream — try another server or Site Scanner.")
 
         direct_info = await self._probe_http_headers(url)
 
@@ -640,18 +729,21 @@ class DownloadManager:
                 except Exception:
                     status = 0
 
+                sample_bytes = b""
                 if status in (0, 403, 405, 501) or (
                     resp_headers and not resp_headers.get("Content-Length")
                 ):
                     try:
                         async with session.get(
                             url,
-                            headers={"Range": "bytes=0-0"},
+                            headers={"Range": "bytes=0-511"},
                             allow_redirects=True,
                         ) as resp:
                             status = resp.status
                             resp_headers = resp.headers
                             final_url = str(resp.url)
+                            if status < 400:
+                                sample_bytes = await resp.content.read(512)
                     except Exception:
                         status = 0
                         resp_headers = None
@@ -662,7 +754,7 @@ class DownloadManager:
                             async with CurlAsyncSession(impersonate="chrome", timeout=12) as cs:
                                 r = await cs.get(
                                     url,
-                                    headers={**headers, "Range": "bytes=0-0"},
+                                    headers={**headers, "Range": "bytes=0-511"},
                                     allow_redirects=True,
                                     stream=True,
                                 )
@@ -678,13 +770,14 @@ class DownloadManager:
                         try:
                             async with session.get(
                                 url,
-                                headers={"User-Agent": "AnyLink/2.0 (Universal Downloader)", "Range": "bytes=0-0"},
+                                headers={"User-Agent": "AnyLink/2.0 (Universal Downloader)", "Range": "bytes=0-511"},
                                 allow_redirects=True,
                             ) as r_alt:
                                 if r_alt.status < 400:
                                     status = r_alt.status
                                     resp_headers = r_alt.headers
                                     final_url = str(r_alt.url)
+                                    sample_bytes = await r_alt.content.read(512)
                         except Exception:
                             pass
                     if not resp_headers or status >= 400:
@@ -712,13 +805,17 @@ class DownloadManager:
                 )
 
                 ext = Path(urlparse(final_url).path).suffix.lower()
+                detected = classify_stream_bytes(final_url, ct, sample_bytes) if sample_bytes else ""
                 is_manifest = (
-                    ext in {".m3u8", ".mpd"}
+                    detected in ("hls", "dash")
+                    or ext in {".m3u8", ".mpd"}
                     or "mpegurl" in ct
                     or "dash+xml" in ct
                 )
+                is_html_body = detected == "html"
                 is_direct = (
                     not is_manifest
+                    and not is_html_body
                     and (
                         is_attachment
                         or (bool(ct) and not is_html_content_type(ct) and ct != "text/plain")
@@ -1207,7 +1304,9 @@ class DownloadManager:
                             if probe.stream_meta:
                                 job.stream_meta = dict(probe.stream_meta)
                             if job.kind == "direct":
-                                max_t = probe.max_threads or 16
+                                max_t = probe.max_threads or optimal_turbo_threads(
+                                    job.url, job.total_bytes, self.settings.turbo_threads
+                                )
                                 job.turbo_threads = max(
                                     1, min(16, max_t, self.settings.turbo_threads)
                                 )
@@ -1216,24 +1315,27 @@ class DownloadManager:
                             self._save_state()
                             await self.broadcast_job(job, force=True)
 
-                            # Queue remaining items for multi-file shares (e.g. TeraBox/Gofile folder)
+                            # Queue remaining items for multi-file shares (skip redundant mirrors on cloud server pickers!)
+                            is_mirror_picker = (probe.extractor or "").lower() in _MIRROR_PICKER_HOSTS
                             if (
                                 probe.is_playlist
                                 and probe.kind == "direct"
                                 and len(probe.playlist_entries) > 1
+                                and not is_mirror_picker
                             ):
                                 for extra in probe.playlist_entries[1:]:
                                     await self.create_download(
                                         CreateDownloadRequest(
                                             url=extra.url,
                                             source_url=probe.source_url,
-                                            request_headers=probe.request_headers,
-                                            mode="audio_mp3" if job.mode == "audio_mp3" else "direct",
-                                            kind="direct",
+                                            request_headers=extra.request_headers or probe.request_headers,
+                                            mode="audio_mp3" if job.mode == "audio_mp3" else ("direct" if extra.is_direct else "video"),
+                                            kind="direct" if extra.is_direct else "media",
                                             title=Path(extra.title).stem or extra.title,
                                             filename=extra.title,
                                             thumbnail=extra.thumbnail,
-                                            extractor=probe.extractor,
+                                            total_bytes=extra.filesize,
+                                            extractor=probe.extractor if extra.is_direct else "auto",
                                             save_dir=custom_save_dir,
                                             stream_meta=extra.stream_meta or {},
                                         )
@@ -1246,27 +1348,39 @@ class DownloadManager:
                                 job.turbo_threads > 1
                                 and job.supports_resume
                                 and job.total_bytes is not None
-                                and job.total_bytes >= 256 * 1024
+                                and job.total_bytes >= 512 * 1024
                             )
                             if use_turbo:
-                                try:
-                                    await self._run_turbo_direct_download(job)
-                                except Exception as tb_exc:
-                                    if self.pause_flags.get(job_id) or self.cancel_flags.get(job_id):
-                                        return
-                                    tb_msg = str(tb_exc).lower()
-                                    if any(
-                                        k in tb_msg
-                                        for k in ("multi-range", "http 403", "http 416", "http 429", "http 503")
-                                    ):
-                                        # Graceful fallback only when host blocks parallel Range connections
-                                        self._cleanup_temp_files(job)
-                                        job.temp_path = None
-                                        job.downloaded_bytes = 0
-                                        job.segment_progress = []
-                                        await self._run_direct_download(job, allow_turbo_upgrade=False)
-                                    else:
+                                cur_t = optimal_turbo_threads(job.url, job.total_bytes, job.turbo_threads)
+                                job.turbo_threads = cur_t
+                                while cur_t >= 2:
+                                    try:
+                                        await self._run_turbo_direct_download(job)
+                                        break
+                                    except Exception as tb_exc:
+                                        if self.pause_flags.get(job_id) or self.cancel_flags.get(job_id):
+                                            return
+                                        tb_msg = str(tb_exc).lower()
+                                        if any(
+                                            k in tb_msg
+                                            for k in ("multi-range", "http 403", "http 416", "http 429", "http 503")
+                                        ):
+                                            self._cleanup_temp_files(job)
+                                            job.temp_path = None
+                                            job.downloaded_bytes = 0
+                                            job.segment_progress = []
+                                            next_t = 1 if ("multi-range" in tb_msg or "http 416" in tb_msg) else step_down_turbo_threads(cur_t)
+                                            if next_t <= 1 or next_t == cur_t:
+                                                await self._run_direct_download(job, allow_turbo_upgrade=False)
+                                                break
+                                            cur_t = next_t
+                                            job.turbo_threads = cur_t
+                                            job.status_detail = f"Throttled — adjusting to {cur_t}x streams..."
+                                            await self.broadcast_job(job, force=True)
+                                            continue
                                         raise
+                                else:
+                                    await self._run_direct_download(job, allow_turbo_upgrade=False)
                             else:
                                 await self._run_direct_download(job)
                         else:
@@ -1438,11 +1552,9 @@ class DownloadManager:
                             return
 
                         req_start = seg["start"] + already
-                        headers = {
-                            "User-Agent": USER_AGENT,
-                            **(job.request_headers or {}),
-                            "Range": f"bytes={req_start}-{seg['end']}",
-                        }
+                        headers = with_origin_if_needed(
+                            {**(job.request_headers or {}), "Range": f"bytes={req_start}-{seg['end']}"}
+                        )
                         async with session.get(job.url, headers=headers, allow_redirects=True) as resp:
                             if resp.status not in (200, 206):
                                 raise RuntimeError(f"Turbo segment {idx} returned HTTP {resp.status}")
@@ -2562,10 +2674,13 @@ class DownloadManager:
             cmd.extend(["--limit-rate", f"{self.settings.speed_limit_kbps}K"])
 
         if job.request_headers:
-            if job.request_headers.get("Referer"):
-                cmd.extend(["--referer", job.request_headers["Referer"]])
-            if job.request_headers.get("Cookie"):
-                cmd.extend(["--add-header", f"Cookie:{job.request_headers['Cookie']}"])
+            norm_hdrs = with_origin_if_needed(job.request_headers)
+            if norm_hdrs.get("Referer"):
+                cmd.extend(["--referer", norm_hdrs["Referer"]])
+            if norm_hdrs.get("Origin"):
+                cmd.extend(["--add-header", f"Origin:{norm_hdrs['Origin']}"])
+            if norm_hdrs.get("Cookie"):
+                cmd.extend(["--add-header", f"Cookie:{norm_hdrs['Cookie']}"])
 
         if job.trim_start or job.trim_end:
             start_s = job.trim_start or "0"
@@ -2917,18 +3032,18 @@ class DownloadManager:
         """Resolve any video, audio, or host link into an inline-playable stream target."""
         audio_url: Optional[str] = None
         duration: Optional[float] = None
-        if target_url and target_url.startswith(("http://", "https://")):
+        if target_url and target_url.startswith(("http://", "https://")) and not is_embed_player_host(target_url):
             resolved_url = target_url
-            headers = dict(request_headers or {})
+            headers = with_origin_if_needed(request_headers or {})
             fname = extract_filename_from_headers(resolved_url, {})
             final_title = title or Path(fname).stem or "Inline Stream"
             thumbnail = None
             extractor = urlparse(raw_url or resolved_url).hostname or "Stream"
             ct = ""
         else:
-            probe = await self.probe_url(raw_url)
+            probe = await self.probe_url(target_url if (target_url and is_embed_player_host(target_url)) else raw_url)
             resolved_url = probe.url
-            headers = dict(probe.request_headers or {})
+            headers = with_origin_if_needed(probe.request_headers or request_headers or {})
             fname = probe.filename
             final_title = title or probe.title or Path(fname).stem or "Inline Stream"
             thumbnail = probe.thumbnail
@@ -2941,7 +3056,7 @@ class DownloadManager:
                 if yt_stream and yt_stream.get("url"):
                     resolved_url = yt_stream["url"]
                     audio_url = yt_stream.get("audio_url")
-                    headers = {**headers, **(yt_stream.get("headers") or {})}
+                    headers = with_origin_if_needed({**headers, **(yt_stream.get("headers") or {})})
                     if yt_stream.get("title"):
                         final_title = yt_stream["title"]
                     if yt_stream.get("thumbnail"):

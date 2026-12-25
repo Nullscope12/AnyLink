@@ -377,7 +377,11 @@ async def validate_stream_candidate(
     page_title: str = "",
 ) -> Optional[dict[str, Any]]:
     """Verify a candidate URL actually returns valid media (HLS/MP4/stream) and is NOT empty or HTML."""
+    pu = urlparse(referer)
+    origin = f"{pu.scheme}://{pu.netloc}" if pu.scheme in ("http", "https") and pu.netloc else ""
     headers = {"User-Agent": USER_AGENT, "Referer": referer, "Range": "bytes=0-4095"}
+    if origin:
+        headers["Origin"] = origin
     try:
         async with session.get(cand, headers=headers, allow_redirects=True) as resp:
             if resp.status >= 400:
@@ -625,10 +629,17 @@ async def _download_m3u8_segments_python(
     dest_path: Path,
     request_headers: dict[str, str],
     on_progress: Optional[Callable[[int, float], Coroutine[Any, Any, None]]] = None,
+    max_workers: int = 8,
 ) -> Path:
-    """Download an HLS M3U8 playlist segment-by-segment in Python and remux via FFmpeg."""
+    """Download an HLS M3U8 playlist in parallel and remux via FFmpeg."""
     hdrs = {"User-Agent": USER_AGENT, **(request_headers or {})}
+    if hdrs.get("Referer") and not any(k.lower() == "origin" for k in hdrs):
+        pu = urlparse(hdrs["Referer"])
+        if pu.scheme in ("http", "https") and pu.netloc:
+            hdrs["Origin"] = f"{pu.scheme}://{pu.netloc}"
     timeout = aiohttp.ClientTimeout(total=120, connect=15)
+    seg_dir = dest_path.parent / f".anylink_hls_{dest_path.stem}"
+    seg_dir.mkdir(parents=True, exist_ok=True)
     ts_path = dest_path.with_suffix(".anylink_tmp.ts")
 
     async def _fetch_manifest_lines(m_url: str, sess: aiohttp.ClientSession, depth: int = 0) -> tuple[str, list[str]]:
@@ -640,6 +651,13 @@ async def _download_m3u8_segments_python(
         if "#EXTM3U" not in txt:
             raise RuntimeError("Response is not an M3U8 playlist")
         lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if any(
+            ("#EXT-X-KEY" in ln and "METHOD=NONE" not in ln)
+            or "#EXT-X-BYTERANGE" in ln
+            or "#EXT-X-MAP" in ln
+            for ln in lines
+        ):
+            raise RuntimeError("Playlist requires FFmpeg/yt-dlp (encrypted or byte-range HLS)")
         # If master playlist, pick highest-bandwidth variant stream
         if depth == 0 and any(ln.startswith("#EXT-X-STREAM-INF") for ln in lines):
             best_bw = -1
@@ -659,23 +677,46 @@ async def _download_m3u8_segments_python(
         return cur_u, segs
 
     try:
-        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as session:
+        connector = aiohttp.TCPConnector(limit=max_workers * 2, limit_per_host=max_workers)
+        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, connector=connector) as session:
             _, seg_urls = await _fetch_manifest_lines(manifest_url, session)
             if not seg_urls:
                 raise RuntimeError("No media segments found in M3U8 playlist")
 
             total_bytes = 0
             start_t = time.monotonic()
-            with open(ts_path, "wb", buffering=1024 * 1024) as fp:
-                for seg_u in seg_urls:
-                    async with session.get(seg_u, allow_redirects=True) as sr:
-                        sr.raise_for_status()
-                        async for chunk in sr.content.iter_chunked(262144):
-                            fp.write(chunk)
-                            total_bytes += len(chunk)
-                            dt = max(0.1, time.monotonic() - start_t)
-                            if on_progress:
-                                await on_progress(total_bytes, total_bytes / dt)
+            sem = asyncio.Semaphore(max(1, min(16, max_workers)))
+            lock = asyncio.Lock()
+
+            async def _grab(idx: int, seg_u: str) -> Path:
+                nonlocal total_bytes
+                seg_file = seg_dir / f"seg_{idx:05d}.ts"
+                async with sem:
+                    last_exc: Optional[Exception] = None
+                    for attempt in range(3):
+                        try:
+                            async with session.get(seg_u, allow_redirects=True) as sr:
+                                sr.raise_for_status()
+                                with open(seg_file, "wb") as sfp:
+                                    async for chunk in sr.content.iter_chunked(262144):
+                                        sfp.write(chunk)
+                                        async with lock:
+                                            total_bytes += len(chunk)
+                                            dt = max(0.1, time.monotonic() - start_t)
+                                            if on_progress:
+                                                await on_progress(total_bytes, total_bytes / dt)
+                            return seg_file
+                        except Exception as exc:
+                            last_exc = exc
+                            await asyncio.sleep(0.3 * (attempt + 1))
+                    raise last_exc or RuntimeError(f"Failed HLS segment {idx}")
+
+            seg_paths = await asyncio.gather(*(_grab(i, u) for i, u in enumerate(seg_urls)))
+
+        with open(ts_path, "wb", buffering=1024 * 1024) as fp:
+            for sp in seg_paths:
+                with open(sp, "rb") as sfp:
+                    shutil.copyfileobj(sfp, fp, length=512 * 1024)
 
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
@@ -697,6 +738,7 @@ async def _download_m3u8_segments_python(
         return dest_path
     finally:
         ts_path.unlink(missing_ok=True)
+        shutil.rmtree(seg_dir, ignore_errors=True)
 
 
 async def resolve_complex_video_url(
